@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import subprocess
@@ -10,6 +11,7 @@ from fastapi import HTTPException
 
 import api
 import realtime_tts
+import voice_migration_qa as qa
 
 THAI = "ไปไหนคะ"
 PCM = b"\x00\x01\x00\xff" * 2400
@@ -61,6 +63,10 @@ class RealtimeSpeechTest(unittest.IsolatedAsyncioTestCase):
             input=audio, capture_output=True, check=True, timeout=10,
         )
         self.assertTrue(decoded.stdout)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "reference.mp3"
+            path.write_bytes(audio)
+            self.assertGreater(qa._audio_seconds(path), 0)
 
     async def test_wrong_text_incomplete_audio_and_provider_errors_are_rejected(self):
         for events in (
@@ -80,6 +86,14 @@ class RealtimeSpeechTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize("จ่าย 100."), normalize("จ่าย100"))
         self.assertNotEqual(normalize("1.5"), normalize("15"))
         self.assertNotEqual(normalize("ค่ะ"), normalize("คะ"))
+
+    async def test_timeout_does_not_wait_past_the_ios_budget(self):
+        async def stalled(*_args, **_kwargs):
+            await asyncio.sleep(10)
+
+        with patch.object(realtime_tts, "SPEECH_TIMEOUT_S", 0.01), patch.object(realtime_tts, "_realtime_pcm", stalled):
+            with self.assertRaisesRegex(realtime_tts.SpeechError, "TimeoutError"):
+                await realtime_tts.synthesize(THAI, model=realtime_tts.DEFAULT_MODEL, voice="marin", api_key="test")
 
 
 class BackendProviderTest(unittest.IsolatedAsyncioTestCase):
@@ -135,3 +149,44 @@ class BackendProviderTest(unittest.IsolatedAsyncioTestCase):
             legacy = post.call_args.kwargs["json"]
             self.assertEqual(legacy["temperature"], 0.3)
             self.assertNotIn("reasoning_effort", legacy)
+
+
+class VoiceMigrationQaTest(unittest.TestCase):
+    def test_selected_corpus_has_24_distinct_audio_references(self):
+        cases = qa.voice_cases(api._steps_path())
+        self.assertEqual(len(cases), 24)
+        self.assertEqual(len({case["thai"] for case in cases}), 24)
+        self.assertEqual({case["source"] for case in cases}, {"steps", "canon"})
+        self.assertTrue(any(case["thai"].endswith("คะ") for case in cases))
+        self.assertTrue(any(case["thai"].endswith("ครับ") for case in cases))
+
+    def test_ab_report_keeps_paired_audio_and_does_not_count_a_warm_cache(self):
+        class FakeAPI:
+            requests = []
+
+            def get(self, url, **_kwargs):
+                response = api.requests.Response()
+                response.status_code = 200
+                response._content = json.dumps({"tts_model": url}).encode()
+                return response
+
+            def post(self, url, *, json, **_kwargs):
+                self.requests.append((url, json))
+                response = api.requests.Response()
+                response.status_code = 200
+                response.headers = {"Content-Type": "audio/mpeg", "X-TTS-Cache": "hit" if "before" in url else "miss"}
+                response._content = b"mp3"
+                return response
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(qa, "_audio_seconds", return_value=2.5):
+            out = Path(temp) / "ab"
+            http = FakeAPI()
+            urls = {side: f"http://{side}" for side in qa.SIDES}
+            report = qa.run(http, urls, [{"ru": "<тест>", "thai": THAI, "phonetic": "пай→ най↗ кха↑",
+                                         "reference": "пай→ най↗ кха↑"}], out, "speech")
+            self.assertEqual(len(report["failures"]), 1)
+            self.assertEqual([body for _, body in http.requests], [{"text_th": THAI, "voice": "nova"}] * 2)
+            self.assertEqual((out / "01-after.mp3").read_bytes(), b"mp3")
+            page = (out / "review.html").read_text(encoding="utf-8")
+            self.assertIn("&lt;тест&gt;", page)
+            self.assertIn("01-before.mp3", page)

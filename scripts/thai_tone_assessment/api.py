@@ -2789,7 +2789,8 @@ class TtsReq(BaseModel):
 _LEGACY_TTS_VOICES = frozenset(
     {"alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"}
 )
-_TTS_CACHE_DIR = Path(tempfile.gettempdir()) / "taika_tts_cache"
+_REALTIME_VOICE_ALIASES = {"nova": realtime_tts.DEFAULT_VOICE, "onyx": "cedar"}
+_TTS_CACHE_DIR = Path(os.getenv("TAIKA_TTS_CACHE_DIR", "").strip() or Path(tempfile.gettempdir()) / "taika_tts_cache")
 
 
 def _legacy_tts(text: str, voice: str) -> bytes:
@@ -2822,6 +2823,8 @@ async def tts_thai(req: TtsReq):
     default_voice = realtime_tts.DEFAULT_VOICE if realtime else "nova"
     supported = realtime_tts.VOICES if realtime else _LEGACY_TTS_VOICES
     voice = (req.voice or default_voice).strip().lower()
+    if realtime:
+        voice = _REALTIME_VOICE_ALIASES.get(voice, voice)
     if voice not in supported:
         voice = default_voice
 

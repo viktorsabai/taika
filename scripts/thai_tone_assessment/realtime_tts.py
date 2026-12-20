@@ -20,6 +20,8 @@ INSTRUCTIONS = (
 )
 _PCM_RATE = 24000
 _PCM_LIMIT = _PCM_RATE * 2 * 75  # 75 seconds of signed 16-bit mono audio
+# Approved iOS clients stop waiting after 20s; leave room for HTTP overhead.
+SPEECH_TIMEOUT_S = 17
 
 
 class SpeechError(Exception):
@@ -86,7 +88,8 @@ def _encode_mp3(pcm: bytes) -> bytes:
 
 async def synthesize(text: str, *, model: str, voice: str, api_key: str) -> bytes:
     try:
-        pcm = await asyncio.wait_for(_realtime_pcm(text, model=model, voice=voice, api_key=api_key), timeout=45)
-        return await asyncio.to_thread(_encode_mp3, pcm)
+        async with asyncio.timeout(SPEECH_TIMEOUT_S):
+            pcm = await _realtime_pcm(text, model=model, voice=voice, api_key=api_key)
+            return await asyncio.to_thread(_encode_mp3, pcm)
     except (OSError, WebSocketException, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
         raise SpeechError(type(exc).__name__) from exc
