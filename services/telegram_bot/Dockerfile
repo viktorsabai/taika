@@ -1,7 +1,7 @@
 FROM python:3.12-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    fonts-inter fonts-noto-core libraqm0 libthai0 tzdata \
+    ffmpeg fonts-inter fonts-noto-core libraqm0 libthai0 tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

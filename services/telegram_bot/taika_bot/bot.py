@@ -36,6 +36,23 @@ BUILDING = (
     "☝️ Собираю фразу. Сейчас скажем словами, а не руками.",
 )
 LISTENING = "🎙 Ну-ка, что ты хочешь сказать?"
+WAIT_CUE_SECONDS = 4
+SENSITIVE = re.compile(r"бол(?:ит|ьн|ь)|врач|больниц|скорая|полици|помогите|авари|паспорт|аллерги", re.I)
+TOPIC_CUES = (
+    (re.compile(r"аэропорт|самол[её]т|рейс|вылет", re.I), (
+        "✈️ В аэропорт? Сейчас подберу слова, чтобы не пришлось объясняться на пальцах.",
+        "Ещё секунда. Фразу собираю, чемодан — это уже к тебе.",
+        "Почти. Хочу дать тебе и слова, и голос.",
+    )),
+    (re.compile(r"кофе|чай|заказ|меню", re.I), (
+        "☕ Так, у стойки сейчас разберёмся. Собираю фразу.",
+        "Один момент. Подберу слова, которые удобно сказать вслух.",
+    )),
+    (re.compile(r"такси|водител|тук[ -]?тук", re.I), (
+        "🚕 Тайка на связи. Подберу слова, чтобы с водителем не пришлось объясняться руками.",
+        "Ещё немного, сверяю фразу.",
+    )),
+)
 SERVICE_MESSAGES = {
     "translate": "Фраза пока не складывается. Давай ещё раз, можно покороче.",
     "transcribe": "Не разобрала голосовое. Ну-ка ещё раз, ближе к микрофону. Или напиши.",
@@ -55,6 +72,36 @@ def _app_button() -> InlineKeyboardButton:
 
 def _caption_size(html: str) -> int:
     return len(unescape(re.sub(r"</?b>", "", html)).encode("utf-16-le")) // 2
+
+
+def translation_cues(ru: str, message_id: int) -> tuple[str, ...]:
+    if SENSITIVE.search(ru):
+        return "Тут важна точность. Собираю фразу по-тайски.", "Ещё немного, готовлю озвучку."
+    for pattern, cues in TOPIC_CUES:
+        if pattern.search(ru):
+            return cues
+    return BUILDING[message_id % len(BUILDING)], "Ещё немного. Хочу дать тебе и фразу, и голос."
+
+
+@asynccontextmanager
+async def waiting_cues(status: Message, cues: tuple[str, ...], *, update_now: bool = False):
+    async def rotate() -> None:
+        for cue in cues:
+            await asyncio.sleep(WAIT_CUE_SECONDS)
+            with suppress(TelegramError):
+                await status.edit_text(cue)
+
+    if update_now:
+        with suppress(TelegramError):
+            await status.edit_text(cues[0])
+        cues = cues[1:]
+    task = asyncio.create_task(rotate())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineKeyboardMarkup:
@@ -222,7 +269,6 @@ class TaikaBot:
             )
             return
         politeness = self.store.politeness(user_id)
-        cue = BUILDING[message.message_id % len(BUILDING)]
         if message.voice:
             async with progress(message, LISTENING) as status:
                 voice = await self._download_voice(message)
@@ -231,15 +277,16 @@ class TaikaBot:
                 ru = await self._validate_ru(message, await self.services.transcribe(voice))
                 if ru is None:
                     return
-                with suppress(TelegramError):
-                    await status.edit_text(cue)
-                await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+                async with waiting_cues(status, translation_cues(ru, message.message_id), update_now=True):
+                    await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         else:
             ru = await self._validate_ru(message, message.text)
             if ru is None:
                 return
-            async with progress(message, cue):
-                await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+            cue, *followups = translation_cues(ru, message.message_id)
+            async with progress(message, cue) as status:
+                async with waiting_cues(status, tuple(followups)):
+                    await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
 
     @staticmethod
     async def _validate_ru(message: Message, text: str) -> str | None:

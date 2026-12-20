@@ -5,6 +5,7 @@ from telegram.error import InvalidToken
 from telegram.ext import Application
 
 from .api import Services
+from .audio import slow_speech
 from .bot import TaikaBot, register, setup_commands
 from .card import check_fonts
 from .config import Config
@@ -40,7 +41,7 @@ def main() -> None:
             .post_shutdown(close_client)
             .build()
         )
-        services = Services(client, config.api_base, config.openai_key, config.asr_model)
+        services = Services(client, config.api_base, config.openai_key, config.asr_model, prepare_audio=slow_speech)
         register(application, TaikaBot(config, services, store))
         application.run_polling(allowed_updates=["message", "callback_query"])
     except InvalidToken:

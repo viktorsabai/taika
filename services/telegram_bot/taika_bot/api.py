@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
@@ -39,11 +40,15 @@ def parse_parts(raw: object) -> tuple[Part, ...]:
 
 
 class Services:
-    def __init__(self, client: httpx.AsyncClient, api_base: str, openai_key: str, asr_model: str):
+    def __init__(
+        self, client: httpx.AsyncClient, api_base: str, openai_key: str, asr_model: str,
+        *, prepare_audio: Callable[[bytes], Awaitable[bytes]] | None = None,
+    ):
         self.client = client
         self.api_base = api_base
         self.openai_key = openai_key
         self.asr_model = asr_model
+        self.prepare_audio = prepare_audio
 
     async def _post(self, step: str, url: str, *, audio: bool = False, **kwargs):
         try:
@@ -78,7 +83,8 @@ class Services:
         return parse_parts(data.get("parts"))
 
     async def speak(self, thai: str) -> bytes:
-        return await self._post("tts", f"{self.api_base}/tts", audio=True, json={"text_th": thai})
+        audio = await self._post("tts", f"{self.api_base}/tts", audio=True, json={"text_th": thai})
+        return await self.prepare_audio(audio) if self.prepare_audio else audio
 
     async def transcribe(self, ogg: bytes) -> str:
         data = await self._post(
