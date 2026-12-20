@@ -1212,7 +1212,6 @@ struct CourseView: View {
             let isPaywallPresented: Bool = {
                 if let o = overlay.overlay {
                     if case .proCoursePaywall = o { return true }
-                    if case .proGiftPaywall = o { return true }
                 }
                 return false
             }()

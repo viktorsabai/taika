@@ -39,12 +39,8 @@ struct AppShell: View {
         switch overlay.overlay {
         case .dictionaryQuickDrawer,
              .profileID,
-             .giftRedeem,
              .gameParkForCourse,
-             .speakerPaywall,
-             .proGiftPaywall:
-            return false
-        case .giftIssued:
+             .speakerPaywall:
             return false
         case .proCoursePaywall:
             return false
@@ -177,17 +173,6 @@ struct AppShell: View {
                             finishFirstEntry(with: .home)
                         }
                     }
-                case .proGiftPaywall:
-                    TaikaPlusPaywallView(
-                        courseId: nil,
-                        reason: .general,
-                        presentationStyle: .overlay,
-                        startInGiftIntent: true
-                    ) {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
-                            overlay.dismiss()
-                        }
-                    }
                 case .speakerToneAha(let courseId, let reason, let fromSpeakerPaywall):
                     SpeakerToneAhaStepView(
                         courseId: courseId,
@@ -246,25 +231,6 @@ struct AppShell: View {
                             overlay.dismiss()
                         }
                     })
-                case .giftRedeem:
-                    TaikaGiftRedeemSheet(
-                        onDismiss: {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
-                                overlay.dismiss()
-                            }
-                        },
-                        onActivated: {
-                            if !onboardingDone {
-                                finishFirstEntry(with: .home)
-                            }
-                        }
-                    )
-                case .giftIssued(let code):
-                    TaikaGiftIssuedSheet(code: code) {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
-                            overlay.dismiss()
-                        }
-                    }
                 case .gameParkForCourse(let courseId):
                     GameParkOverlayView(
                         source: .main,

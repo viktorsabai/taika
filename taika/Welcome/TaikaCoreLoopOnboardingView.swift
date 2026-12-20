@@ -716,19 +716,6 @@ struct TaikaCoreLoopOnboardingView: View {
                         .foregroundStyle(PD.ColorToken.textSecondary.opacity(0.72))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 18)
-                    Button {
-                        OverlayPresenter.shared.presentGiftRedeem()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "gift.fill")
-                            Text("У меня есть подарок")
-                        }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                    }
-                    .buttonStyle(.plain)
                 }
                 .transition(reassemble)
             }

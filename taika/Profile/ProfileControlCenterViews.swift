@@ -1339,31 +1339,14 @@ private struct ProfileTaikaPlusCard: View {
             }
             .buttonStyle(.plain)
 
-            HStack {
-                Button(action: onRestore) {
-                    Text(restoreInFlight ? "Восстановление…" : "Восстановить покупку")
-                        .font(PD.FontToken.caption(12, weight: .semibold))
-                        .foregroundStyle(brand)
-                }
-                .buttonStyle(.plain)
-                .disabled(restoreInFlight)
-                Spacer()
-                Button {
-                    if pro.isPro {
-                        OverlayPresenter.shared.presentGiftPaywall()
-                    } else {
-                        OverlayPresenter.shared.presentGiftRedeem()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "gift.fill")
-                        Text(pro.isPro ? "Подарить" : "Есть подарок")
-                    }
-                    .font(PD.FontToken.caption(11, weight: .semibold))
-                    .foregroundStyle(PD.ColorToken.textSecondary.opacity(0.9))
-                }
-                .buttonStyle(.plain)
+            Button(action: onRestore) {
+                Text(restoreInFlight ? "Восстановление…" : "Восстановить покупку")
+                    .font(PD.FontToken.caption(12, weight: .semibold))
+                    .foregroundStyle(brand)
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.plain)
+            .disabled(restoreInFlight)
 
             HStack(spacing: 0) {
                 profileCapability("book.closed", "Курсы", pro.isPro)

@@ -16,19 +16,16 @@ struct TaikaPlusPaywallView: View {
     let courseId: String?
     let reason: ProGateReason
     let presentationStyle: TaikaPaywallPresentationStyle
-    let startInGiftIntent: Bool
     let onClose: () -> Void
 
     init(
         courseId: String?,
         reason: ProGateReason = .general,
         presentationStyle: TaikaPaywallPresentationStyle = .overlay,
-        startInGiftIntent: Bool = false,
         onClose: @escaping () -> Void
     ) {
         self.courseId = courseId
         self.presentationStyle = presentationStyle
-        self.startInGiftIntent = startInGiftIntent
         self.reason = {
             if reason == .general, let courseId, !courseId.isEmpty {
                 return .lockedCourse
@@ -36,7 +33,6 @@ struct TaikaPlusPaywallView: View {
             return reason
         }()
         self.onClose = onClose
-        _giftIntent = State(initialValue: startInGiftIntent)
     }
 
     @ObservedObject private var pro = ProManager.shared
@@ -58,9 +54,6 @@ struct TaikaPlusPaywallView: View {
     @State private var authInProgress = false
     @State private var continuePurchaseAfterAuth = false
     @State private var showProSuccess = false
-    /// Paywall: для себя vs подарок другу (код + share).
-    @State private var giftIntent = false
-    @State private var giftIssueInFlight = false
 
     private var accentFill: LinearGradient { theme.currentAccentFill }
     private var accentTint: Color { theme.currentAccentTintColor }
@@ -72,17 +65,12 @@ struct TaikaPlusPaywallView: View {
     }
 
     private var offersIntroTrial: Bool {
-        guard !giftIntent else { return false }
-        return introEligible == true || (introEligible == nil && selectedPackage?.storeProduct.introductoryDiscount != nil)
+        introEligible == true || (introEligible == nil && selectedPackage?.storeProduct.introductoryDiscount != nil)
     }
 
     private var primaryCTATitle: String {
-        if purchaseInFlight || giftIssueInFlight { return giftIntent ? "Готовим подарок…" : "Оформляем…" }
-        if isLoadingOfferings, selectedPackage == nil, !giftIntent { return "Загружаем…" }
-        if giftIntent {
-            if !auth.isLoggedIn { return "Войти и купить подарок" }
-            return "Купить подарок"
-        }
+        if purchaseInFlight { return "Оформляем…" }
+        if isLoadingOfferings, selectedPackage == nil { return "Загружаем…" }
         if !auth.isLoggedIn {
             return offersIntroTrial
                 ? TaikaProConfig.introTrialCTALogin
@@ -95,9 +83,6 @@ struct TaikaPlusPaywallView: View {
     }
 
     private var legalLine: String {
-        if giftIntent {
-            return "После оплаты получишь код для друга. Почта не нужна — просто отправь код."
-        }
         if offersIntroTrial {
             return TaikaProConfig.introTrialLegalLine
         }
@@ -115,9 +100,6 @@ struct TaikaPlusPaywallView: View {
     }
     private var lifetimePackage: Package? {
         offerings?.current?.package(identifier: TaikaProConfig.PackageIdentifier.lifetime)
-    }
-    private var giftPackage: Package? {
-        offerings?.current?.package(identifier: TaikaProConfig.PackageIdentifier.giftLifetime)
     }
 
     var body: some View {
@@ -236,7 +218,7 @@ struct TaikaPlusPaywallView: View {
 
     @ViewBuilder
     private var quotaBlock: some View {
-        if !giftIntent, reason == .speakerBreakdown {
+        if reason == .speakerBreakdown {
             GlassQuota(
                 title: "Попытки Спикера",
                 detail: pro.isPro ? "без лимита" : "\(trainingAttempts.remainingToday) осталось сегодня",
@@ -267,22 +249,19 @@ struct TaikaPlusPaywallView: View {
 
     private var heroBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(giftIntent ? "Подари Taika Pro" : reason.heroTitle)
+            Text(reason.heroTitle)
                 .font(.system(size: 24, weight: .bold))
                 .foregroundStyle(CD.ColorToken.text)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text(giftIntent
-                 ? "Купил — получил код — друг вставил. Почта не нужна."
-                 : reason.heroSubtitle)
+            Text(reason.heroSubtitle)
                 .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(CD.ColorToken.textSecondary)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if !giftIntent,
-               let courseId, !courseId.isEmpty,
+            if let courseId, !courseId.isEmpty,
                let title = CourseData.shared.title(for: courseId)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !title.isEmpty {
@@ -293,23 +272,12 @@ struct TaikaPlusPaywallView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(nil, value: giftIntent)
     }
 
     // MARK: - Plans
 
     private var planPicker: some View {
-        VStack(spacing: 10) {
-            giftIntentPicker
-
-            Group {
-                if giftIntent {
-                    giftPlanStack
-                } else {
-                    selfPlanStack
-                }
-            }
-        }
+        selfPlanStack
     }
 
     private var selfPlanStack: some View {
@@ -339,61 +307,6 @@ struct TaikaPlusPaywallView: View {
                 isHero: false
             )
         }
-    }
-
-    private var giftPlanStack: some View {
-        planRow(
-            id: giftPackage?.identifier ?? TaikaProConfig.PackageIdentifier.giftLifetime,
-            title: "Taika Pro",
-            priceLine: giftPriceLine,
-            subtitle: "Навсегда · код после оплаты",
-            badge: nil,
-            isHero: true
-        )
-    }
-
-    private var giftIntentPicker: some View {
-        HStack(spacing: 0) {
-            giftIntentChip(title: "Для себя", selected: !giftIntent) {
-                giftIntent = false
-                preselectPackageIfNeeded()
-                Task { await refreshIntroEligibility() }
-            }
-            giftIntentChip(title: "В подарок", selected: giftIntent) {
-                giftIntent = true
-                selectedPackageId = giftPackage?.identifier ?? TaikaProConfig.PackageIdentifier.giftLifetime
-                introEligible = false
-            }
-        }
-        .padding(3)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.white.opacity(0.06))
-        )
-    }
-
-    private func giftIntentChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(selected ? Color.black.opacity(0.88) : CD.ColorToken.textSecondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .background {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(accentFill)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var giftPriceLine: String {
-        if let p = giftPackage ?? lifetimePackage {
-            return "\(p.storeProduct.localizedPriceString) разово"
-        }
-        return "\(TaikaProConfig.MarketingPrice.lifetimeTHB.formatted()) ฿ разово"
     }
 
     private var annualPriceLine: String {
@@ -556,45 +469,17 @@ struct TaikaPlusPaywallView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, alignment: .center)
 
-            if giftIntent {
-                Button {
-                    OverlayPresenter.shared.presentGiftRedeem()
-                } label: {
-                    Text("У меня есть код")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(CD.ColorToken.text)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(
-                            Capsule(style: .continuous)
-                                .stroke(Color.white.opacity(0.28), lineWidth: 1)
-                        )
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    Task { await restoreTapped() }
-                } label: {
-                    Text(restoreInFlight ? "Восстановление…" : "У меня уже есть подписка")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(CD.ColorToken.textSecondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.plain)
-                .disabled(restoreInFlight)
-
-                Button {
-                    OverlayPresenter.shared.presentGiftRedeem()
-                } label: {
-                    Text("У меня есть подарок")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(CD.ColorToken.textSecondary.opacity(0.9))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 2)
-                }
-                .buttonStyle(.plain)
+            Button {
+                Task { await restoreTapped() }
+            } label: {
+                Text(restoreInFlight ? "Восстановление…" : "У меня уже есть подписка")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(CD.ColorToken.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
             }
+            .buttonStyle(.plain)
+            .disabled(restoreInFlight)
 
             HStack(spacing: 16) {
                 Button("Privacy") {
@@ -706,10 +591,6 @@ struct TaikaPlusPaywallView: View {
 
     private func preselectPackage(from offerings: Offerings) {
         guard let current = offerings.current else { return }
-        if giftIntent {
-            selectedPackageId = giftPackage?.identifier ?? TaikaProConfig.PackageIdentifier.giftLifetime
-            return
-        }
         let order = [
             TaikaProConfig.PackageIdentifier.annual,
             TaikaProConfig.PackageIdentifier.monthly,
@@ -722,11 +603,6 @@ struct TaikaPlusPaywallView: View {
             }
         }
         selectedPackageId = current.availablePackages.first?.identifier
-    }
-
-    private func preselectPackageIfNeeded() {
-        guard let offerings else { return }
-        preselectPackage(from: offerings)
     }
 
     private func refreshIntroEligibility() async {
@@ -786,10 +662,6 @@ struct TaikaPlusPaywallView: View {
             showAuthSheet = true
             return
         }
-        if giftIntent {
-            await purchaseGift()
-            return
-        }
         guard RevenueCatBootstrap.isConfigured else {
             purchaseError = "Подписка временно недоступна. Попробуй позже или восстанови покупку."
             return
@@ -805,62 +677,6 @@ struct TaikaPlusPaywallView: View {
             return
         }
         await purchase(pkg)
-    }
-
-    private func purchaseGift() async {
-        purchaseError = nil
-        await ProManager.shared.syncRevenueCatIdentity(userId: auth.currentUserID)
-        let buyerId = RevenueCatBootstrap.isConfigured ? Purchases.shared.appUserID : auth.currentUserID
-
-        if let pkg = giftPackage ?? (RevenueCatBootstrap.isConfigured ? lifetimePackage : nil) {
-            purchaseInFlight = true
-            defer { purchaseInFlight = false }
-            do {
-                let result = try await Purchases.shared.purchase(package: pkg)
-                ProManager.shared.applyRevenueCatCustomerInfo(result.customerInfo)
-                let tx = result.transaction?.transactionIdentifier
-                try await issueAndPresentGift(
-                    buyerRCId: buyerId,
-                    transactionId: tx,
-                    demo: false
-                )
-            } catch {
-                if isPurchaseCancelledError(error) { return }
-                purchaseError = "Покупка подарка не прошла. Попробуй ещё раз."
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
-            }
-            return
-        }
-
-        #if DEBUG
-        do {
-            try await issueAndPresentGift(buyerRCId: buyerId, transactionId: nil, demo: true)
-        } catch {
-            purchaseError = error.localizedDescription
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
-        }
-        #else
-        purchaseError = "Подарок скоро появится в App Store. Пока можно активировать код: «У меня есть подарок»."
-        #endif
-    }
-
-    private func issueAndPresentGift(
-        buyerRCId: String?,
-        transactionId: String?,
-        demo: Bool
-    ) async throws {
-        giftIssueInFlight = true
-        defer { giftIssueInFlight = false }
-        let code = try await TaikaGiftService.issueCode(
-            buyerRCId: buyerRCId,
-            transactionId: transactionId,
-            demo: demo
-        )
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        onClose()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            OverlayPresenter.shared.presentGiftIssued(code: code)
-        }
     }
 
     private func purchase(_ pkg: Package) async {

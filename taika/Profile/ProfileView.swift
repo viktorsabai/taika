@@ -367,34 +367,6 @@ private struct ProfileProSheet: View {
                         }
                         .environmentObject(theme)
                         .opacity(restoreInFlight ? 0.72 : 1)
-                        ProfileGlassRow(
-                            title: "У меня есть подарок",
-                            subtitle: "Активировать код от друга",
-                            systemImage: "gift.fill",
-                            trailing: "chevron.right"
-                        ) {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                OverlayPresenter.shared.presentGiftRedeem()
-                            }
-                        }
-                        .environmentObject(theme)
-                        if pro.isPro {
-                            ProfileGlassRow(
-                                title: "Подарить Taika Pro",
-                                subtitle: "Купить код для друга — без почты",
-                                systemImage: "gift",
-                                trailing: "chevron.right"
-                            ) {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                dismiss()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                    OverlayPresenter.shared.presentGiftPaywall()
-                                }
-                            }
-                            .environmentObject(theme)
-                        }
                         Text("Доступ и покупки синхронизируются через Apple ID. Если что-то не совпало, открой поддержку из профиля.")
                             .font(PD.FontToken.caption(12))
                             .foregroundStyle(PD.ColorToken.textSecondary)

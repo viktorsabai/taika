@@ -24,9 +24,6 @@ enum TaikaProConfig {
         static let annual = "$rc_annual"
         static let monthly = "$rc_monthly"
         static let lifetime = "$rc_lifetime"
-        /// Non-consumable gift SKU без entitlement у покупателя (ASC + RevenueCat).
-        /// Пока пакета нет в Offering — paywall gift-режим использует demo issue при DEBUG / GIFT_DEMO.
-        static let giftLifetime = "taika_gift_lifetime"
     }
 
     /// Маркетинговые fallback-цены (THB), пока offerings не загрузились.
