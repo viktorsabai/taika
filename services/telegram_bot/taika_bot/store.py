@@ -21,7 +21,6 @@ def bangkok_day(moment: datetime | None = None) -> str:
 class SavedPhrase:
     id: str
     phrase: Phrase
-    voice_id: str
 
 
 class Store:
@@ -98,12 +97,13 @@ class Store:
     def delivered(self, user_id: int, message_id: int, item: SavedPhrase, quota_day: str | None) -> None:
         phrase = item.phrase
         now = time.time()
+        # Keep the original NOT NULL column compatible with deployed SQLite volumes.
         with self.db:
             cursor = self.db.execute("""
                 INSERT INTO phrases (id, user_id, request_id, ru, thai, phonetic, parts, voice_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, request_id) DO NOTHING
+                VALUES (?, ?, ?, ?, ?, ?, ?, '', ?) ON CONFLICT(user_id, request_id) DO NOTHING
             """, (item.id, user_id, message_id, phrase.ru, phrase.thai, phrase.phonetic,
-                  self._parts_json(phrase.parts), item.voice_id, now))
+                  self._parts_json(phrase.parts), now))
             if cursor.rowcount and quota_day is not None:
                 self.db.execute("""
                     INSERT INTO users (id, quota_day, quota_used) VALUES (?, ?, 1)
@@ -120,15 +120,11 @@ class Store:
         if row is None:
             return None
         parts = tuple(Part(p, m) for p, m in json.loads(row["parts"]))
-        return SavedPhrase(row["id"], Phrase(row["ru"], row["thai"], row["phonetic"], parts), row["voice_id"])
+        return SavedPhrase(row["id"], Phrase(row["ru"], row["thai"], row["phonetic"], parts))
 
     def set_parts(self, phrase_id: str, parts: tuple[Part, ...]) -> None:
         with self.db:
             self.db.execute("UPDATE phrases SET parts = ? WHERE id = ?", (self._parts_json(parts), phrase_id))
-
-    def set_voice(self, phrase_id: str, voice_id: str) -> None:
-        with self.db:
-            self.db.execute("UPDATE phrases SET voice_id = ? WHERE id = ?", (voice_id, phrase_id))
 
     def arm_practice(self, user_id: int, phrase_id: str) -> None:
         with self.db:
