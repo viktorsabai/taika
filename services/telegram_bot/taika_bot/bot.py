@@ -18,7 +18,10 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from .api import Part, Phrase, ServiceError, Services
 from .card import CardMode, render_card
 from .config import Config
-from .dialogue import DIALOGUE_HINTS, DIALOGUE_TTL, DIALOGUE_TURNS, OPENING, Dialogue, has_thai
+from .dialogue import (
+    DIALOGUE_HINTS, DIALOGUE_TTL, DIALOGUE_TURNS, OPENING, Dialogue,
+    expects_name, has_thai, looks_like_name, recognition_prompt,
+)
 from .presentation import display_russian, phrase_caption, reading, request_steps, spaced_thai, tone_feedback, word_breakdown
 from .store import SavedPhrase, Store, bangkok_day
 
@@ -368,7 +371,10 @@ class TaikaBot:
                 audio = await self._download_voice(message)
                 if audio is None:
                     return
-                text = await self.services.transcribe(audio, language="ru" if help_mode else "th")
+                text = await self.services.transcribe(
+                    audio, language="ru" if help_mode else "th",
+                    prompt=None if help_mode else recognition_prompt(state.latest),
+                )
             else:
                 text = message.text
             text = " ".join(text.split())
@@ -389,9 +395,15 @@ class TaikaBot:
                     "Теперь скажи это мне по-тайски. Мы на том же месте.", hint=True,
                 )
             else:
-                if not has_thai(text):
+                name_question = expects_name(state.latest)
+                if not has_thai(text) and not (name_question and looks_like_name(text)):
+                    retry = (
+                        "Название не расслышала. Напиши его как на карте — можно латиницей. Продолжим отсюда."
+                        if name_question else
+                        "Я не разобрала. Скажи ещё раз по-тайски. Если не хватает слов, помогу ответить."
+                    )
                     await message.reply_text(
-                        "Я не разобрала. Скажи ещё раз по-тайски. Если не хватает слов, помогу ответить.",
+                        retry,
                         reply_markup=self._dialogue_buttons(state, show_meaning=False),
                     )
                     return

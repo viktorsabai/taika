@@ -105,6 +105,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.asr_text = f" {RU} "
         self.thai_asr_text = DIALOGUE_HEARD
         self.dialogue_fails = False
+        self.dialogue_reply = (DIALOGUE_REPLY, DIALOGUE_RU)
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.backend))
         self.telegram = TelegramStub()
         self.app = Application.builder().token(self.config.bot_token).request(self.telegram).updater(None).build()
@@ -153,7 +154,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             thai = b'name="language"\r\n\r\nth\r\n' in request.content
             return httpx.Response(200, json={"text": self.thai_asr_text if thai else self.asr_text})
         if path == "/v1/chat/completions":
-            body = {"choices": [{"message": {"content": json.dumps({"thai": DIALOGUE_REPLY, "ru": DIALOGUE_RU})}}]}
+            thai, ru = self.dialogue_reply
+            body = {"choices": [{"message": {"content": json.dumps({"thai": thai, "ru": ru})}}]}
             return httpx.Response(503) if self.dialogue_fails else httpx.Response(200, json=body)
         if path == "/thai_phonetic":
             return httpx.Response(200, json={
@@ -401,6 +403,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         asr = self.requests("/v1/audio/transcriptions")
         for request, language in zip(asr, (b"th", b"ru", b"th"), strict=True):
             self.assertIn(b'name="language"\r\n\r\n' + language + b"\r\n", request.content)
+        self.assertIn(OPENING.thai.encode(), asr[0].content)
+        self.assertNotIn(b'name="prompt"', asr[1].content)
+        self.assertIn(DIALOGUE_REPLY.encode(), asr[2].content)
         self.assertFalse(self.requests("/assess"))
         await self.click(old_end)
         self.assertIn("старой реплики", self.calls("sendMessage")[-1]["text"])
@@ -419,6 +424,53 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests("/v1/chat/completions")), 2)
         self.assertEqual(len(self.requests("/smart_speaker")), 2)
         self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 0)
+
+    async def open_beach_dialogue(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        self.dialogue_reply = ("ไปหาดไหนบ่อยคะ", "На какой пляж ты часто ходишь?")
+        await self.voice()
+        return self.store.dialogue(ACCOUNT)
+
+    async def test_dialogue_passes_a_spoken_beach_name_and_question_context(self):
+        state = await self.open_beach_dialogue()
+        self.thai_asr_text = "Karon"
+        self.dialogue_reply = ("หาดกะรนเหรอคะ ดีเลย", "Карон? Здорово!")
+        await self.voice()
+
+        transcription = self.requests("/v1/audio/transcriptions")[-1].content
+        self.assertIn(b'name="prompt"', transcription)
+        self.assertIn(state.latest.thai.encode(), transcription)
+        self.assertNotIn(b"Karon", transcription)
+        messages = json.loads(self.requests("/v1/chat/completions")[-1].content)["messages"]
+        self.assertEqual([(entry["role"], entry["content"]) for entry in messages[1:]], [
+            ("assistant", OPENING.thai), ("user", DIALOGUE_HEARD),
+            ("assistant", state.latest.thai), ("user", "Karon"),
+        ])
+        self.assertEqual(self.store.dialogue(ACCOUNT).history[-1], ("Karon", self.dialogue_reply[0]))
+
+    async def test_dialogue_can_retry_a_missed_beach_name_in_text(self):
+        state = await self.open_beach_dialogue()
+        self.thai_asr_text = ""
+        await self.voice()
+
+        self.assertIn("как на карте", self.calls("sendMessage")[-1]["text"])
+        self.assertEqual(len(self.requests("/v1/chat/completions")), 1)
+        self.assertEqual(self.store.dialogue(ACCOUNT), state)
+
+        # A map spelling or familiar Russian spelling belong to the same turn.
+        self.dialogue_reply = ("หาดบางเทากับหาดกะรนเหรอคะ", "Банг Тао и Карон?")
+        await self.text("Bang Tao, Карон")
+        self.assertEqual(len(self.requests("/v1/chat/completions")), 2)
+        self.assertEqual(self.store.dialogue(ACCOUNT).history[-1], ("Bang Tao, Карон", self.dialogue_reply[0]))
+        self.assertFalse(self.requests("/smart_speaker"))
+
+    async def test_dialogue_does_not_accept_non_thai_as_names_without_a_name_question(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        await self.text("Karon")
+        self.assertIn("Скажи ещё раз по-тайски", self.calls("sendMessage")[-1]["text"])
+        self.assertFalse(self.requests("/v1/chat/completions"))
 
     async def test_dialogue_translation_toggles_in_place_without_changing_help_mode(self):
         self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
