@@ -7,7 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .api import Part, Phrase
-from .dialogue import Dialogue
+from .dialogue import OPENING, Dialogue
 
 BANGKOK = ZoneInfo("Asia/Bangkok")
 PHRASE_TTL = 7 * 24 * 60 * 60
@@ -75,6 +75,10 @@ class Store:
                 payload TEXT NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS dialogue_openings (
+                user_id INTEGER PRIMARY KEY,
+                thai TEXT NOT NULL
+            );
         """)
         self.next_cleanup = 0.0
         self._purge(time.time())
@@ -100,6 +104,7 @@ class Store:
         return Dialogue(
             id=data["id"],
             latest=Phrase(*data["latest"]),
+            opening_thai=data.get("opening_thai", OPENING.thai),
             history=tuple(tuple(turn) for turn in data["history"]),
             hint=Phrase(*data["hint"]) if data["hint"] else None,
             help_pending=data["help_pending"],
@@ -108,12 +113,17 @@ class Store:
             updated_at=row["updated_at"],
         )
 
-    def save_dialogue(self, user_id: int, state: Dialogue) -> None:
+    def last_dialogue_opening(self, user_id: int) -> str | None:
+        row = self.db.execute("SELECT thai FROM dialogue_openings WHERE user_id = ?", (user_id,)).fetchone()
+        return row["thai"] if row else None
+
+    def save_dialogue(self, user_id: int, state: Dialogue, *, new_session: bool = False) -> None:
         def pack(phrase: Phrase | None) -> tuple[str, str, str] | None:
             return (phrase.ru, phrase.thai, phrase.phonetic) if phrase else None
 
         payload = json.dumps({
             "id": state.id, "latest": pack(state.latest), "history": state.history, "hint": pack(state.hint),
+            "opening_thai": state.opening_thai,
             "help_pending": state.help_pending, "hints_used": state.hints_used, "last_input": state.last_input,
         }, ensure_ascii=False)
         with self.db:
@@ -121,6 +131,11 @@ class Store:
                 INSERT INTO dialogues (user_id, payload, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
             """, (user_id, payload, time.time()))
+            if new_session:
+                self.db.execute("""
+                    INSERT INTO dialogue_openings (user_id, thai) VALUES (?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET thai = excluded.thai
+                """, (user_id, state.opening_thai))
 
     def clear_dialogue(self, user_id: int) -> None:
         with self.db:

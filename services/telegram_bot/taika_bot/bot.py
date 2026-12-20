@@ -19,8 +19,8 @@ from .api import Part, Phrase, ServiceError, Services
 from .card import CardMode, render_card
 from .config import Config
 from .dialogue import (
-    DIALOGUE_HINTS, DIALOGUE_TTL, DIALOGUE_TURNS, OPENING, Dialogue,
-    expects_name, has_thai, looks_like_name, recognition_prompt,
+    DIALOGUE_HINTS, DIALOGUE_TTL, DIALOGUE_TURNS, Dialogue,
+    choose_opening, expects_name, has_thai, looks_like_name, recognition_prompt,
 )
 from .presentation import display_russian, phrase_caption, reading, request_steps, spaced_thai, tone_feedback, word_breakdown
 from .store import SavedPhrase, Store, bangkok_day
@@ -335,13 +335,15 @@ class TaikaBot:
             return
         self.store.clear_practice(user_id)
         self.store.clear_dialogue(user_id)
-        state = Dialogue(uuid4().hex)
-        async with progress(message, "Сейчас поздороваюсь…"):
+        previous = self.store.last_dialogue_opening(user_id) or (state.opening_thai if state else None)
+        opening = choose_opening(previous)
+        state = Dialogue(uuid4().hex, latest=opening, opening_thai=opening.thai)
+        async with progress(message, "Сейчас начну…"):
             await self._dialogue_voice(
                 message, state.latest, self._dialogue_buttons(state),
                 self._dialogue_instruction(state),
             )
-        self.store.save_dialogue(user_id, state)
+        self.store.save_dialogue(user_id, state, new_session=True)
 
     @staticmethod
     def _dialogue_caption(phrase: Phrase, instruction: str, *, show_russian: bool = False) -> str:
@@ -410,7 +412,7 @@ class TaikaBot:
                 if len(text) > RUSSIAN_LIMIT:
                     await message.reply_text("Давай покороче: одну мысль за реплику.")
                     return
-                reply = await self.services.dialogue_turn(OPENING.thai, state.history, text)
+                reply = await self.services.dialogue_turn(state.opening_thai, state.history, text)
                 next_state = replace(
                     state, latest=reply, history=(*state.history, (text, reply.thai)), last_input=message.message_id,
                 )
