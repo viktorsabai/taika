@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from io import BytesIO
 from unicodedata import category
@@ -5,8 +6,17 @@ from unicodedata import category
 from PIL import Image, ImageDraw, ImageFont, features
 
 from .api import Phrase
+from .config import ASSETS
+from .presentation import ARROWS, reading, spaced_thai
 
 THAI_LEADING = "เแโใไ"
+# Dark variants of TaikaDynamicColors in the iOS app.
+BACKGROUND = "#0D0D0F"
+SURFACE = "#202025"
+TEXT = "#FFFFFF"
+SECONDARY = "#B3B3B3"
+ACCENT = "#F25CA6"
+STROKE = "#343438"
 
 
 @lru_cache(maxsize=8)
@@ -20,8 +30,16 @@ def check_fonts(latin: str, thai: str) -> None:
     try:
         _font(latin, 40)
         _font(thai, 54)
+        _wordmark()
     except OSError as exc:
         raise ValueError("Card fonts not found; configure TAIKA_LATIN_FONT and TAIKA_THAI_FONT") from exc
+
+
+@lru_cache(maxsize=1)
+def _wordmark() -> Image.Image:
+    with Image.open(ASSETS / "TaikaWordmark@3x.png") as original:
+        image = original.convert("RGBA")
+        return image.resize((224, round(224 * image.height / image.width)), Image.Resampling.LANCZOS)
 
 
 def _clusters(word: str) -> list[str]:
@@ -55,35 +73,49 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, wi
     return lines
 
 
-def render_card(phrase: Phrase, latin_path: str, thai_path: str) -> bytes:
-    width, margin, inner = 940, 80, 52
-    label = _font(latin_path, 23)
+def render_card(phrase: Phrase | tuple[Phrase, ...], latin_path: str, thai_path: str) -> bytes:
+    steps = (phrase,) if isinstance(phrase, Phrase) else phrase
+    width, margin, x = 940, 28, 82
+    label = _font(latin_path, 26)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    content = [
-        ("СМЫСЛ", phrase.ru, _font(latin_path, 40), 58),
-        ("ПО-ТАЙСКИ", phrase.thai, _font(thai_path, 54), 84),
-        ("КАК СКАЗАТЬ", phrase.phonetic, _font(latin_path, 38), 56),
+    blocks = [[
+        (_wrap(measure, text, font, width - 2 * x), font, leading, fill)
+        for text, font, leading, fill in (
+            (reading(item), _font(latin_path, 51), 68, TEXT),
+            (item.ru, _font(latin_path, 39), 49, TEXT),
+            (spaced_thai(item.thai), _font(thai_path, 37), 57, SECONDARY),
+        )
+    ] for item in steps]
+    block_heights = [
+        80 + sum(len(lines) * leading for lines, _, leading, _ in block) for block in blocks
     ]
-    x = margin + inner
-    blocks = [
-        (title, _wrap(measure, text, font, width - 2 * x), font, step)
-        for title, text, font, step in content
-    ]
-    height = 230 + sum(94 + len(lines) * step for _, lines, _, step in blocks)
-    image = Image.new("RGB", (width, height), "#EDF0E8")
+    height = 188 + sum(block_heights)
+    image = Image.new("RGB", (width, height), BACKGROUND)
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((margin, 56, width - margin, height - 58), radius=42, fill="#FFFCF5")
-    draw.text((x, 102), "Taika", font=_font(latin_path, 40), fill="#1D4435")
-    y = 188
-    for heading, lines, font, step in blocks:
-        draw.line((x, y, width - x, y), fill="#D4DCD0", width=2)
-        y += 25
-        draw.text((x, y), heading, font=label, fill="#395F4F", anchor="lt")
-        y += 42
-        for line in lines:
-            draw.text((x, y), line, font=font, fill="#142D26", anchor="lt")
-            y += step
-        y += 27
+    draw.rounded_rectangle((margin, margin, width - margin, height - margin),
+                           radius=60, fill=SURFACE, outline=STROKE, width=2)
+    wordmark = _wordmark()
+    image.paste(wordmark, (x, 72), wordmark)
+    draw.text((width - x, 94), "СПИКЕР", font=label, fill=SECONDARY, anchor="ra")
+    y = 146
+    for index, (block, block_height) in enumerate(zip(blocks, block_heights), 1):
+        draw.line((x, y, width - x, y), fill=STROKE, width=2)
+        top = y + 24
+        title = f"{index:02} / {len(blocks):02}    КАК СКАЗАТЬ" if len(blocks) > 1 else "КАК СКАЗАТЬ"
+        draw.text((x, top), title, font=label, fill=ACCENT, anchor="la")
+        top += 44
+        for row, (lines, font, leading, fill) in enumerate(block):
+            for line in lines:
+                if row == 0:
+                    offset = float(x)
+                    for segment in re.split(rf"([{ARROWS}])", line):
+                        draw.text((offset, top), segment, font=font,
+                                  fill=ACCENT if segment and segment in ARROWS else fill, anchor="la")
+                        offset += draw.textlength(segment, font=font)
+                else:
+                    draw.text((x, top), line, font=font, fill=fill, anchor="la")
+                top += leading
+        y += block_height
     output = BytesIO()
     image.save(output, "PNG", optimize=True)
     return output.getvalue()

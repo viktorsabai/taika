@@ -15,10 +15,11 @@ from telegram import Update
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
-from taika_bot.api import Phrase, Services
-from taika_bot.bot import BUILDING, NO_TONE, START_TITLE, TaikaBot, assessment_text, register
+from taika_bot.api import Part, Phrase, Services
+from taika_bot.bot import BUILDING, START_TITLE, TaikaBot, register
 from taika_bot.card import render_card
 from taika_bot.config import Config
+from taika_bot.presentation import NO_TONE, reading, request_steps, spaced_thai, tone_feedback
 from taika_bot.store import PRACTICE_TTL, Store, bangkok_day
 
 OGG = b"OggS fake incoming Telegram voice"
@@ -26,6 +27,9 @@ MP3 = b"ID3 fake Taika pronunciation"
 RU = "Здравствуйте"
 TH = "สวัสดีค่ะ"
 READING = "са↘-ват↘-ди→ кха↘"
+INTRO = "Давай познакомимся."
+INTRO_TH = "มาทำความรู้จักกันเถอะ ค่ะ"
+INTRO_READING = "ма→ там→-кхвам→-ру↑-джак↓ кан→ тхё↓ кха↘"
 ACCOUNT = 42
 OTHER = 43
 
@@ -112,6 +116,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.backend_telegram_predecessors.append((path, self.telegram.calls[-1]))
         if path == "/smart_speaker":
             payload = json.loads(request.content)
+            if payload["text_ru"] == INTRO:
+                return httpx.Response(200, json={"thai": INTRO_TH, "phonetic": INTRO_READING, "parts": []})
             if payload["text_ru"] == "Где аптека?":
                 return httpx.Response(200, json={
                     "thai": "ร้านขายยาอยู่ที่ไหนคะ",
@@ -136,7 +142,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             if self.assess_fails:
                 return httpx.Response(503)
             return httpx.Response(200, json={"total_score": 79, "syllables": [
-                {"tone_expected": "Falling", "tone_actual": "Mid", "tone_score": 79},
+                {"syllable": "са↘", "tone_expected": "Falling", "tone_actual": "Mid", "tone_score": 79},
+                {"syllable": "ват↘", "tone_expected": "Falling", "tone_actual": "Falling"},
+                {"syllable": "ди→", "tone_expected": "Mid", "tone_actual": None},
             ]})
         raise AssertionError(f"Unexpected service call: {path}")
 
@@ -186,7 +194,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.text(RU)
         self.assertEqual(json.loads(self.requests("/smart_speaker")[0].content), {"text_ru": RU, "politeness": "male"})
         voice = self.calls("sendVoice")[0]
-        self.assertEqual(voice["caption"], f"<b>{RU}</b>\n\nสวัสดีครับ\n<i>са↘-ват↘-ди→ кхрап↗</i>")
+        self.assertEqual(voice["caption"], f"{RU}\n<b>са↘-ват↘-ди→ · кхрап↗</b>\n{spaced_thai('สวัสดีครับ')}")
         self.assertEqual(voice["parse_mode"], "HTML")
         self.assertEqual(voice["reply_markup"]["inline_keyboard"][1][0]["copy_text"]["text"], "สวัสดีครับ")
         self.assertEqual(self.telegram.uploads[0][:2], ("taika.mp3", MP3))
@@ -227,7 +235,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("authorization", translation.headers)
         self.assertEqual(json.loads(translation.content), {"text_ru": RU, "politeness": "female"})
         self.assertEqual(json.loads(self.requests("/tts")[0].content), {"text_th": TH})
-        self.assertEqual(self.calls("sendVoice")[0]["caption"], f"<b>{RU}</b>\n\n{TH}\n<i>{READING}</i>")
+        self.assertEqual(self.calls("sendVoice")[0]["caption"],
+                         f"{RU}\n<b>са↘-ват↘-ди→ · кха↘</b>\n{spaced_thai(TH)}")
         self.assertIn("Слушаю голосовое", self.calls("sendMessage")[0]["text"])
         self.assertEqual(self.calls("editMessageText")[-1]["text"], BUILDING)
         self.assertEqual(self.calls("deleteMessage")[-1]["message_id"], 1001)
@@ -243,7 +252,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.click(card, OTHER)
         self.assertEqual(len(self.calls("sendPhoto")), 3)
         await self.click(practice, OTHER)
-        self.assertIn(READING, self.calls("sendMessage")[-1]["text"])
+        self.assertIn("са↘-ват↘-ди→ · кха↘", self.calls("sendMessage")[-1]["text"])
         self.store.close()
         self.bot.store = self.store = Store(self.db)
         await self.voice(OTHER, message_id=500)
@@ -252,7 +261,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'name="text"\r\n\r\n' + TH.encode(), assessment)
         self.assertIn(b'name="phonetic"\r\n\r\n' + READING.encode(), assessment)
         self.assertIn(OGG, assessment)
-        self.assertIn("нужен нисходящий тон", self.calls("sendMessage")[-1]["text"])
+        self.assertIn("эталон ↘, услышала →", self.calls("sendMessage")[-1]["text"])
         self.assertFalse(self.requests("/v1/audio/transcriptions"))
         await self.voice(OTHER, message_id=500)
         self.assertEqual(len(self.requests("/assess")), 1)
@@ -357,6 +366,42 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(order.index("sendVoice"), order.index("deleteMessage"))
         self.assertIn("Можно &lt;чай&gt; &amp; кофе?", self.calls("sendVoice")[0]["caption"])
 
+    async def test_multiple_steps_share_one_voice_response_and_one_free_quota(self):
+        await self.text(f"Привет, как дела? {INTRO}")
+        calls = [json.loads(req.content) for req in self.requests("/smart_speaker")]
+        self.assertEqual([payload["text_ru"] for payload in calls], ["Привет, как дела?", INTRO])
+        audio, = self.calls("sendVoice")
+        self.assertIn("<b>1.</b> Привет, как дела?", audio["caption"])
+        self.assertIn(f"<b>2.</b> {INTRO}", audio["caption"])
+        self.assertEqual(json.loads(self.requests("/tts")[0].content)["text_th"], f"{TH}\n\n{INTRO_TH}")
+        self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 1)
+
+    async def test_multi_step_practice_uses_selected_reference_after_restart(self):
+        await self.text(f"Привет, как дела?\n{INTRO}", OTHER)
+        practice = self.actions()[1]
+        self.store.close()
+        self.bot.store = self.store = Store(self.db)
+        await self.click(practice, OTHER)
+        options = self.calls("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        second = options[1][0]["callback_data"]
+        await self.click(second, OTHER)
+        prompt = self.calls("sendMessage")[-1]
+        self.assertIn("2/2", prompt["text"])
+        await self.click(prompt["reply_markup"]["inline_keyboard"][0][0]["callback_data"], OTHER)
+        self.assertEqual(json.loads(self.requests("/tts")[-1].content)["text_th"], INTRO_TH)
+        await self.voice(OTHER)
+        assessment, = self.requests("/assess")
+        self.assertIn(b'name="text"\r\n\r\n' + INTRO_TH.encode(), assessment.content)
+        self.assertIn(b'name="phonetic"\r\n\r\n' + INTRO_READING.encode(), assessment.content)
+        self.assertFalse(self.requests("/v1/audio/transcriptions"))
+
+    async def test_previous_release_pending_practice_still_resolves(self):
+        await self.text(RU, OTHER)
+        phrase_id = self.actions()[1].partition(":")[2]
+        self.store.arm_practice(OTHER, phrase_id)
+        await self.voice(OTHER)
+        self.assertEqual(len(self.requests("/assess")), 1)
+
 
 class UnitTest(unittest.TestCase):
     def test_owner_id_is_loaded_from_environment_and_validated(self):
@@ -372,9 +417,36 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(bangkok_day(datetime(2026, 12, 20, 17, 0, tzinfo=timezone.utc)), "2026-12-21")
 
     def test_silence_is_not_scored_as_a_wrong_tone(self):
-        self.assertEqual(assessment_text({"total_score": 0, "syllables": [
+        self.assertEqual(tone_feedback({"total_score": 0, "syllables": [
             {"tone_expected": "Mid", "tone_actual": None, "tone_score": None}
-        ]}), NO_TONE)
+        ]}), [NO_TONE])
+
+    def test_tone_rows_keep_spoken_order_and_distinguish_all_states(self):
+        text, = tone_feedback({"total_score": 60, "syllables": [
+            {"syllable": "са↓", "tone_expected": "Low", "tone_actual": "Falling"},
+            {"syllable": "ват↓", "tone_expected": "Low", "tone_actual": "Low"},
+            {"syllable": "ди→", "tone_expected": "Mid", "tone_actual": None},
+        ]})
+        self.assertIn("↻ <b>са↓</b> · эталон ↓, услышала ↘", text)
+        self.assertIn("✓ <b>ват↓</b> · похоже", text)
+        self.assertIn("— <b>ди→</b> · не расслышала", text)
+        self.assertLess(text.index("са↓"), text.index("ват↓"))
+        self.assertLess(text.index("ват↓"), text.index("ди→"))
+        self.assertNotIn("60/100", text)
+
+    def test_spaced_thai_does_not_change_the_source_letters(self):
+        original = "สวัสดีเป็นยังไงบ้าง"
+        spaced = spaced_thai(original)
+        self.assertGreater(len(spaced.split()), 1)
+        self.assertEqual(spaced.replace(" ", ""), original)
+
+    def test_reading_does_not_drop_the_particle_when_gloss_is_partial(self):
+        phrase = Phrase(RU, TH, READING, (Part("са↘-ват↘-ди→", "здравствуйте"),))
+        self.assertIn("кха↘", reading(phrase))
+
+    def test_split_leaves_decimals_and_addresses_intact(self):
+        self.assertEqual(request_steps("Это ул. Сукхумвит, д. 2. Стоит 2.50 бат."),
+                         ("Это ул. Сукхумвит, д. 2.", "Стоит 2.50 бат."))
 
     def test_card_wraps_long_thai_and_cyrillic(self):
         raw = render_card(Phrase("Где аптека? " * 10, TH * 30, f"{READING} " * 15),

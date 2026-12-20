@@ -21,6 +21,11 @@ def bangkok_day(moment: datetime | None = None) -> str:
 class SavedPhrase:
     id: str
     phrase: Phrase
+    steps: tuple[Phrase, ...] = ()
+
+    @property
+    def segments(self) -> tuple[Phrase, ...]:
+        return self.steps or (self.phrase,)
 
 
 class Store:
@@ -32,6 +37,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY,
                 politeness TEXT NOT NULL DEFAULT 'female',
@@ -54,6 +60,15 @@ class Store:
                 UNIQUE (user_id, request_id)
             );
             CREATE INDEX IF NOT EXISTS phrases_created ON phrases(created_at);
+            CREATE TABLE IF NOT EXISTS phrase_steps (
+                phrase_id TEXT NOT NULL REFERENCES phrases(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                ru TEXT NOT NULL,
+                thai TEXT NOT NULL,
+                phonetic TEXT NOT NULL,
+                parts TEXT NOT NULL,
+                PRIMARY KEY (phrase_id, position)
+            );
         """)
         self.next_cleanup = 0.0
         self._purge(time.time())
@@ -104,6 +119,12 @@ class Store:
                 VALUES (?, ?, ?, ?, ?, ?, ?, '', ?) ON CONFLICT(user_id, request_id) DO NOTHING
             """, (item.id, user_id, message_id, phrase.ru, phrase.thai, phrase.phonetic,
                   self._parts_json(phrase.parts), now))
+            if cursor.rowcount and item.steps:
+                self.db.executemany("""
+                    INSERT INTO phrase_steps (phrase_id, position, ru, thai, phonetic, parts)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, [(item.id, index, step.ru, step.thai, step.phonetic, self._parts_json(step.parts))
+                      for index, step in enumerate(item.steps)])
             if cursor.rowcount and quota_day is not None:
                 self.db.execute("""
                     INSERT INTO users (id, quota_day, quota_used) VALUES (?, ?, 1)
@@ -119,12 +140,24 @@ class Store:
         """, (phrase_id, user_id, time.time() - PHRASE_TTL)).fetchone()
         if row is None:
             return None
-        parts = tuple(Part(p, m) for p, m in json.loads(row["parts"]))
-        return SavedPhrase(row["id"], Phrase(row["ru"], row["thai"], row["phonetic"], parts))
+        steps = self.db.execute(
+            "SELECT ru, thai, phonetic, parts FROM phrase_steps WHERE phrase_id = ? ORDER BY position",
+            (phrase_id,),
+        )
+        return SavedPhrase(row["id"], self._load_phrase(row), tuple(self._load_phrase(step) for step in steps))
 
-    def set_parts(self, phrase_id: str, parts: tuple[Part, ...]) -> None:
+    @staticmethod
+    def _load_phrase(row: sqlite3.Row) -> Phrase:
+        parts = tuple(Part(p, m) for p, m in json.loads(row["parts"]))
+        return Phrase(row["ru"], row["thai"], row["phonetic"], parts)
+
+    def set_parts(self, item: SavedPhrase, position: int, parts: tuple[Part, ...]) -> None:
         with self.db:
-            self.db.execute("UPDATE phrases SET parts = ? WHERE id = ?", (self._parts_json(parts), phrase_id))
+            if item.steps:
+                self.db.execute("UPDATE phrase_steps SET parts = ? WHERE phrase_id = ? AND position = ?",
+                                (self._parts_json(parts), item.id, position))
+            else:
+                self.db.execute("UPDATE phrases SET parts = ? WHERE id = ?", (self._parts_json(parts), item.id))
 
     def arm_practice(self, user_id: int, phrase_id: str) -> None:
         with self.db:
@@ -146,8 +179,8 @@ class Store:
         row = self.db.execute("SELECT practice_id FROM users WHERE id = ?", (user_id,)).fetchone()
         return row["practice_id"] if row else None
 
-    def practice_phrase(self, user_id: int, phrase_id: str) -> SavedPhrase | None:
+    def practice_phrase(self, user_id: int, target: str) -> SavedPhrase | None:
         row = self.db.execute(
-            "SELECT practice_until FROM users WHERE id = ? AND practice_id = ?", (user_id, phrase_id)
+            "SELECT practice_until FROM users WHERE id = ? AND practice_id = ?", (user_id, target)
         ).fetchone()
-        return self.phrase(user_id, phrase_id) if row and row["practice_until"] > time.time() else None
+        return self.phrase(user_id, target.partition(":")[0]) if row and row["practice_until"] > time.time() else None
