@@ -23,6 +23,7 @@ LOG = logging.getLogger(__name__)
 VOICE_SECONDS = 30
 VOICE_BYTES = 2 * 1024 * 1024
 RUSSIAN_LIMIT = 120
+APP_STORE_URL = "https://apps.apple.com/app/id6811925740"
 START_TITLE = "Привет! Я Тайка 🇹🇭"
 START = (
     f"<b>{START_TITLE}</b>\n"
@@ -46,6 +47,14 @@ SERVICE_MESSAGES = {
 
 def _button(text: str, action: str, *, style: str | None = None) -> InlineKeyboardButton:
     return InlineKeyboardButton(text, callback_data=action, style=style)
+
+
+def _app_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton("Taika в App Store ↗", url=APP_STORE_URL)
+
+
+def _caption_size(html: str) -> int:
+    return len(unescape(re.sub(r"</?b>", "", html)).encode("utf-16-le")) // 2
 
 
 def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineKeyboardMarkup:
@@ -88,22 +97,26 @@ class TaikaBot:
     def _has_full_access(self, user_id: int) -> bool:
         return user_id == self.config.owner_user_id or user_id in self.config.pilot_user_ids
 
-    def _settings(self, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    def _settings(self, user_id: int, *, show_app: bool = True) -> tuple[str, InlineKeyboardMarkup]:
         female = self.store.politeness(user_id) == "female"
-        gender = "женщина" if female else "мужчина"
-        ending = "ค่ะ / คะ" if female else "ครับ"
-        switch = (
-            _button("Переключить на мужской вариант", "style:male", style="primary") if female else
-            _button("Переключить на женский вариант", "style:female", style="primary")
+        ending = (
+            "<b>кха↘</b>, в вопросах обычно <b>кха↗</b>" if female else "<b>кхрап↑</b>"
         )
-        return (f"<b>✓ Я говорю как: {gender}</b>\nВежливое окончание: {ending}",
-                InlineKeyboardMarkup([[switch], [_button("Мой доступ", "plan")]]))
+        rows = [[
+            _button("✓ Женщина · кха" if female else "Женщина · кха", "style:female",
+                    style="primary" if female else None),
+            _button("Мужчина · кхрап" if female else "✓ Мужчина · кхрап", "style:male",
+                    style=None if female else "primary"),
+        ], [_button("Мой доступ", "plan")]]
+        if show_app:
+            rows.append([_app_button()])
+        return f"<b>Я говорю как</b>\nВ конце фразы: {ending}.", InlineKeyboardMarkup(rows)
 
     async def start(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
             self.store.clear_practice(user_id)
-            label, markup = self._settings(user_id)
+            label, markup = self._settings(user_id, show_app=False)
             await message.reply_text(f"{START}\n\n{label}", parse_mode=ParseMode.HTML, reply_markup=markup)
 
     async def settings(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -111,6 +124,12 @@ class TaikaBot:
         async with self._lock(user_id):
             label, markup = self._settings(user_id)
             await message.reply_text(label, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    async def app(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(
+            "Я и на iPhone. Там у Taika есть курсы, уроки и Спикер.",
+            reply_markup=InlineKeyboardMarkup([[_app_button()]]),
+        )
 
     async def _show_plan(self, message: Message, user_id: int) -> None:
         if self._has_full_access(user_id):
@@ -244,12 +263,9 @@ class TaikaBot:
         )
         caption = phrase_caption(steps)
 
-        def caption_size(html: str) -> int:
-            return len(unescape(re.sub(r"</?b>", "", html)).encode("utf-16-le")) // 2
-
-        if caption_size(caption) > 1024:
+        if _caption_size(caption) > 1024:
             caption = phrase_caption(steps, pretty=False)
-        if caption_size(caption) > 1024 or len(phrase.thai) > 400:
+        if _caption_size(caption) > 1024 or len(phrase.thai) > 400:
             await message.reply_text("Перевод получился слишком длинным. Раздели фразу на две.")
             return
         audio = await self.services.speak(phrase.thai)
@@ -274,23 +290,21 @@ class TaikaBot:
             await message.reply_text("Время для проверки вышло. Нажми «Сказать самому» под фразой ещё раз.")
             self.store.clear_practice(user_id, message.message_id)
             return
-        async with progress(message, "🎙 Так, где голос взлетел? Сейчас сверю с эталоном…"):
+        async with progress(message, "🎙 Слушаю. Сейчас сравню с моим вариантом."):
             voice = await self._download_voice(message)
             if voice is None:
                 return
             result = await self.services.assess(item.segments[index], voice)
         rows = [[
-            _button("Эталон ▶", f"listen:{item.id}:{index}"),
-            _button("Повторить", f"practice:{item.id}:{index}"),
+            _button("▶ Послушать", f"listen:{item.id}:{index}"),
+            _button("Ещё попытка", f"practice:{item.id}:{index}"),
         ]]
         if index + 1 < len(item.segments):
             rows.append([_button("Следующая реплика →", f"practice:{item.id}:{index + 1}", style="primary")])
-        feedback = tone_feedback(result)
-        for page, text in enumerate(feedback):
-            await message.reply_text(
-                text, parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(rows) if page == len(feedback) - 1 else None,
-            )
+        await message.reply_text(
+            tone_feedback(result), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows),
+            reply_parameters=ReplyParameters(message.message_id, allow_sending_without_reply=True),
+        )
         self.store.clear_practice(user_id, message.message_id)
 
     async def _send_card(self, message: Message, steps: tuple[Phrase, ...], mode: CardMode) -> None:
@@ -332,8 +346,8 @@ class TaikaBot:
     async def _callback(self, message: Message, user_id: int, action: str, value: str) -> None:
         if action == "style":
             self.store.set_politeness(user_id, value)
-            label, markup = self._settings(user_id)
             from_start = (message.text or "").startswith((START_TITLE, "Напиши или скажи голосовым по-русски"))
+            label, markup = self._settings(user_id, show_app=not from_start)
             text = f"{START}\n\n{label}" if from_start else label
             try:
                 await message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -387,14 +401,23 @@ class TaikaBot:
                 return
             step = item.segments[index]
             position = f" · {index + 1}/{len(item.segments)}" if item.steps else ""
-            await message.reply_text(
-                f"🎙 <b>Твоя очередь{position}</b>\n"
-                f"<b>{escape(display_russian(step.ru))}</b>\n{escape(reading(step))}\n\n"
-                "Сначала послушай меня. Потом повтори эту реплику. Не гони, тон важнее скорости.\n\n"
-                "Выйти из репетиции: /cancel",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[_button("Эталон ▶", f"listen:{item.id}:{index}")]]),
-            )
+            title = f"🎙 <b>Скажи за мной{position}</b>\n{escape(display_russian(step.ru))}"
+            instruction = "Теперь запиши голосовое. Выйти: /cancel"
+            caption = f"{title}\n<b>{escape(reading(step))}</b>\n\n{instruction}"
+            if _caption_size(caption) > 1024:
+                caption = f"{title}\n\n{instruction}"
+            self.store.clear_practice(user_id)
+            try:
+                async with progress(message, "Сейчас скажу первой…"):
+                    audio = await self.services.speak(step.thai)
+                    await message.reply_voice(
+                        InputFile(audio, filename="taika.mp3"),
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                    )
+            except ServiceError:
+                await message.reply_text("Не получилось включить голос. Нажми кнопку ещё раз.")
+                return
             self.store.arm_practice(user_id, f"{item.id}:{index}")
         elif action == "listen":
             step = item.segments[index]
@@ -411,6 +434,7 @@ def register(application: Application, bot: TaikaBot) -> None:
     application.add_handler(CommandHandler("settings", bot.settings, filters=private))
     application.add_handler(CommandHandler("plan", bot.plan, filters=private))
     application.add_handler(CommandHandler("cancel", bot.cancel, filters=private))
+    application.add_handler(CommandHandler("app", bot.app, filters=private))
     application.add_handler(MessageHandler(private & ~filters.COMMAND & (filters.TEXT | filters.VOICE), bot.input))
     application.add_handler(MessageHandler(private, bot.unsupported))
     application.add_handler(CallbackQueryHandler(
@@ -428,6 +452,7 @@ async def setup_commands(application: Application) -> None:
         BotCommand("settings", "Я говорю как…"),
         BotCommand("plan", "Мой доступ и лимит"),
         BotCommand("cancel", "Отменить проверку"),
+        BotCommand("app", "Taika для iPhone"),
     ])
 
 

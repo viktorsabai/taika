@@ -9,8 +9,14 @@ from .api import Part, Phrase
 
 ARROWS = "→↓↘↑↗"
 TONES = dict(zip(("Mid", "Low", "Falling", "High", "Rising"), ARROWS))
-TONE_NAMES = dict(zip(ARROWS, ("ровный", "низкий", "падающий", "высокий", "восходящий")))
-NO_TONE = "Тон я не расслышала. Ну-ка ещё раз: чуть ближе к микрофону и без спешки."
+COACH_TIPS = {
+    "Mid": "Представь, что напеваешь одну ноту. На ней же скажи слог, от начала до конца.",
+    "Low": "Начни чуть ниже своего обычного голоса и останься там. Тише говорить не нужно.",
+    "Falling": "Начни чуть выше и опусти голос к концу слога. Не обрывай его на середине.",
+    "High": "Начни на обычной высоте и закончи немного выше. Не громче, а выше.",
+    "Rising": "Начни низко, а в конце чуть приподними голос, как в коротком «а?»",
+}
+NO_TONE = "Не расслышала тоны. Давай ещё раз: ближе к микрофону и чуть медленнее."
 THAI_RUN = re.compile(r"[\u0e01-\u0e3a\u0e40-\u0e4e]+")
 SENTENCE_END = re.compile(r"[.!?…]+[»”\")]*\s+| *\n+ *")
 ABBREVIATION = re.compile(r"(?:\b[а-яa-z]|\b(?:ул|г-н|д|кв|стр|корп|им|напр|руб))\.$", re.I)
@@ -136,48 +142,29 @@ def word_breakdown(sections: list[tuple[Phrase, tuple[Part, ...] | None]]) -> li
     return messages
 
 
-def tone_feedback(data: dict) -> list[str]:
+def tone_feedback(data: dict) -> str:
     syllables = data.get("syllables")
-    if not isinstance(syllables, list):
-        return [NO_TONE]
-    rows = []
-    heard_arrows: set[str] = set()
-    matches = unheard = 0
-    for index, syllable in enumerate(syllables, 1):
+    if not isinstance(syllables, list) or not syllables:
+        return NO_TONE
+    heard = 0
+    for syllable in syllables:
         if not isinstance(syllable, dict):
             continue
-        label = syllable.get("syllable")
-        # Use the recognisable Cyrillic label sent by /assess, not a row number when it exists.
-        label = "".join(re.findall(r"[а-яё‑-]", label.lower())) if isinstance(label, str) else ""
-        label = escape(label.strip("-‑")[:36]) or f"Слог {index}"
         expected = syllable.get("tone_expected")
         actual = syllable.get("tone_actual")
-        want = TONES.get(expected, "") if isinstance(expected, str) else ""
-        got = TONES.get(actual, "") if isinstance(actual, str) else ""
-        if not want or not got:
-            unheard += 1
-        elif want == got:
-            matches += 1
-        else:
-            heard_arrows.update((want, got))
-            rows.append(f"↻ <b>{label}{want}</b> · эталон {want}, услышала {got}")
-    if not matches and not rows:
-        return [NO_TONE]
-    summary = f"<b>Ну-ка, сверим тоны</b>\n✓ Похоже: {matches}  ·  ↻ Повтори: {len(rows)}"
-    if unheard:
-        summary += f"  ·  ○ Не слышно: {unheard}"
-    messages = [summary]
-    for row in rows:
-        if len(messages[-1]) + len(row) + 2 > 3500:
-            messages.append(row)
-        else:
-            messages[-1] += f"\n{row}"
-    if heard_arrows:
-        legend = " · ".join(f"{arrow} {TONE_NAMES[arrow]}" for arrow in ARROWS if arrow in heard_arrows)
-        messages[-1] += f"\n<i>{legend}</i>"
-    if rows or unheard:
-        tip = "Не гони. Сначала послушай меня: это подсказка по тонам, не экзамен."
-    else:
-        tip = "Все тоны похожи. Вот это уже звучит!"
-    messages[-1] += f"\n\n<i>{tip}</i>"
-    return messages
+        if not all(isinstance(tone, str) and tone in TONES for tone in (expected, actual)):
+            continue
+        if expected == actual:
+            heard += 1
+            continue
+        label = syllable.get("syllable")
+        if not isinstance(label, str):
+            continue
+        label = label.lower().translate(str.maketrans("", "", ARROWS + "\ufe0e\ufe0f")).strip()
+        if re.fullmatch(r"[а-яё]{1,36}", label):
+            return f"Давай только <b>«{label}»</b> подправим. {COACH_TIPS[expected]}"
+    if heard == len(syllables):
+        return "Вот теперь похоже на мой вариант! Попробуй сказать ещё раз целиком, не по слогам."
+    if heard:
+        return "То, что я расслышала, похоже. Давай ещё раз целиком, чуть ближе к микрофону."
+    return NO_TONE
