@@ -19,8 +19,10 @@ from taika_bot.api import Part, Phrase, Services
 from taika_bot.bot import APP_STORE_URL, BUILDING, LISTENING, START_TITLE, TaikaBot, register
 from taika_bot.card import PINK_MILK, pink_milk_gradient, render_card
 from taika_bot.config import Config
+from taika_bot.dialogue import DIALOGUE_TTL, DIALOGUE_TURNS, OPENING
 from taika_bot.presentation import (
-    NO_TONE, display_pronunciation, display_russian, reading, request_steps, spaced_thai, tone_feedback, word_breakdown,
+    NO_TONE, WORD_GAP, display_pronunciation, display_russian, reading, request_steps, spaced_thai, tone_feedback,
+    word_breakdown,
 )
 from taika_bot.store import PRACTICE_TTL, Store, bangkok_day
 
@@ -32,6 +34,9 @@ READING = "са↘-ват↘-ди→ кха↘"
 INTRO = "Давай познакомимся."
 INTRO_TH = "มาทำความรู้จักกันเถอะ ค่ะ"
 INTRO_READING = "ма→ там→-кхвам→-ру↑-джак↓ кан→ тхё↓ кха↘"
+DIALOGUE_HEARD = "สบายดีครับ แล้วคุณล่ะครับ"
+DIALOGUE_REPLY = "ฉันสบายดีค่ะ วันนี้ไปไหนมาคะ"
+DIALOGUE_RU = "У меня всё хорошо. Где ты сегодня был?"
 ACCOUNT = 42
 OTHER = 43
 
@@ -76,7 +81,7 @@ class TelegramStub(BaseRequest):
         elif name == "sendVoice":
             result = message(uid, 1000, voice={"file_id": "taika-file", "file_unique_id": "taika", "duration": 1})
         elif name in {"sendMessage", "sendPhoto", "editMessageText"}:
-            result = message(uid, 1001)
+            result = message(uid, 1002 if params.get("text", "").startswith("На этом остановимся") else 1001)
         elif name in {"answerCallbackQuery", "deleteMessage"}:
             result = True
         else:
@@ -98,6 +103,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.has_parts = True
         self.words_fail_for = None
         self.asr_text = f" {RU} "
+        self.thai_asr_text = DIALOGUE_HEARD
+        self.dialogue_fails = False
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.backend))
         self.telegram = TelegramStub()
         self.app = Application.builder().token(self.config.bot_token).request(self.telegram).updater(None).build()
@@ -143,7 +150,13 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(503)
             return httpx.Response(200, json={"parts": [{"p": READING, "m": "приветствие"}]})
         if path == "/v1/audio/transcriptions":
-            return httpx.Response(200, json={"text": self.asr_text})
+            thai = b'name="language"\r\n\r\nth\r\n' in request.content
+            return httpx.Response(200, json={"text": self.thai_asr_text if thai else self.asr_text})
+        if path == "/v1/chat/completions":
+            body = {"choices": [{"message": {"content": json.dumps({"thai": DIALOGUE_REPLY, "ru": DIALOGUE_RU})}}]}
+            return httpx.Response(503) if self.dialogue_fails else httpx.Response(200, json=body)
+        if path == "/thai_phonetic":
+            return httpx.Response(200, json={"phonetic": "чан↗ са↓-бай→-ди→ кха↘ ван→-ни↑ пай→ най↗ ма→ кха↗"})
         if path == "/assess":
             if self.assess_fails:
                 return httpx.Response(503)
@@ -206,7 +219,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.text(RU)
         self.assertEqual(json.loads(self.requests("/smart_speaker")[0].content), {"text_ru": RU, "politeness": "male"})
         voice = self.calls("sendVoice")[0]
-        self.assertEqual(voice["caption"], f"{RU}\n\n<b>са↘·ват↘·ди→ кхрап↗</b>\n{spaced_thai('สวัสดีครับ')}")
+        self.assertEqual(voice["caption"], f"{RU}\n\n<b>са↘·ват↘·ди→{WORD_GAP}кхрап↗</b>\n{spaced_thai('สวัสดีครับ')}")
         self.assertEqual(voice["parse_mode"], "HTML")
         self.assertEqual(voice["reply_markup"]["inline_keyboard"][1][0]["copy_text"]["text"], "สวัสดีครับ")
         self.assertEqual(voice["reply_markup"]["inline_keyboard"][1][0]["text"], "Копировать тайский")
@@ -262,10 +275,28 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(translation.content), {"text_ru": RU, "politeness": "female"})
         self.assertEqual(json.loads(self.requests("/tts")[0].content), {"text_th": TH})
         self.assertEqual(self.calls("sendVoice")[0]["caption"],
-                         f"{RU}\n\n<b>са↘·ват↘·ди→ кха↘</b>\n{spaced_thai(TH)}")
+                         f"{RU}\n\n<b>са↘·ват↘·ди→{WORD_GAP}кха↘</b>\n{spaced_thai(TH)}")
         self.assertEqual(self.calls("sendMessage")[0]["text"], LISTENING)
         self.assertIn(self.calls("editMessageText")[-1]["text"], BUILDING)
         self.assertEqual(self.calls("deleteMessage")[-1]["message_id"], 1001)
+
+    async def test_airport_voice_updates_one_waiting_message_after_recognition(self):
+        self.asr_text = "Сколько стоит доехать до аэропорта?"
+        translate = self.bot.services.translate
+
+        async def hold_for_cues(*args):
+            for _ in range(5):
+                await asyncio.sleep(0)
+            return await translate(*args)
+
+        with patch("taika_bot.bot.WAIT_CUE_SECONDS", 0), patch.object(self.bot.services, "translate", hold_for_cues):
+            await self.voice()
+        self.assertEqual(len(self.calls("sendMessage")), 1)
+        edits = self.calls("editMessageText")
+        self.assertIn("В аэропорт?", edits[0]["text"])
+        self.assertIn("чемодан", edits[1]["text"])
+        self.assertTrue(all(edit["message_id"] == 1001 for edit in edits))
+        self.assertEqual(len(self.calls("deleteMessage")), 1)
 
     async def test_asr_text_is_tidied_for_display_without_rewriting_backend_input(self):
         self.asr_text = " привет  как дела ? "
@@ -296,7 +327,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                          ["taika-show.png", "taika-say.png", "taika-say.png"])
         self.assertEqual(len(self.backend_calls), 4)  # only translation and voice, no API calls for cards
         await self.click(practice, OTHER)
-        self.assertIn("са↘·ват↘·ди→ кха↘", self.calls("sendVoice")[-1]["caption"])
+        self.assertIn(f"са↘·ват↘·ди→{WORD_GAP}кха↘", self.calls("sendVoice")[-1]["caption"])
         self.assertEqual(json.loads(self.requests("/tts")[-1].content)["text_th"], TH)
         self.store.close()
         self.bot.store = self.store = Store(self.db)
@@ -332,6 +363,95 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.voice(OTHER)
         self.assertEqual(len(self.requests("/assess")), 2)
         self.assertEqual(len(self.requests("/v1/audio/transcriptions")), 1)
+
+    async def test_owner_dialogue_remembers_turns_while_russian_help_does_not_change_topic(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        self.assertIn("Я начну", self.calls("sendVoice")[-1]["caption"])
+        self.assertEqual(json.loads(self.requests("/tts")[0].content)["text_th"], OPENING.thai)
+        meaning, _, old_end = self.actions()
+        await self.click(meaning)
+        self.assertIn(OPENING.ru, self.calls("sendMessage")[-1]["text"])
+        await self.voice(message_id=500)
+        _, help_button, _ = self.actions()
+        self.store.close()
+        self.bot.store = self.store = Store(self.db)
+        await self.click(help_button)
+        self.asr_text = "Я сегодня был на пляже."
+        await self.voice(message_id=501)
+        self.assertIn("Я сегодня был на пляже.", self.calls("sendVoice")[-1]["caption"])
+        self.assertEqual(len(self.store.dialogue(ACCOUNT).history), 1)
+        self.assertFalse(self.store.dialogue(ACCOUNT).help_pending)
+        self.assertEqual(json.loads(self.requests("/smart_speaker")[0].content)["text_ru"], self.asr_text)
+        await self.voice(message_id=502)
+        await self.voice(message_id=502)  # duplicates don't generate a second reply
+        requests = self.requests("/v1/chat/completions")
+        self.assertEqual(len(requests), 2)
+        recent = json.loads(requests[-1].content)["messages"][1:]
+        self.assertEqual([(entry["role"], entry["content"]) for entry in recent],
+                         [("assistant", OPENING.thai), ("user", DIALOGUE_HEARD),
+                          ("assistant", DIALOGUE_REPLY), ("user", DIALOGUE_HEARD)])
+        asr = self.requests("/v1/audio/transcriptions")
+        for request, language in zip(asr, (b"th", b"ru", b"th"), strict=True):
+            self.assertIn(b'name="language"\r\n\r\n' + language + b"\r\n", request.content)
+        self.assertFalse(self.requests("/assess"))
+        await self.click(old_end)
+        self.assertIn("старой реплики", self.calls("sendMessage")[-1]["text"])
+        end = self.actions()[-1]
+        await self.click(end)
+        self.assertIsNone(self.store.dialogue(ACCOUNT))
+        summary = self.calls("sendMessage")[-1]
+        self.assertIn("от тебя: <b>2</b>", summary["text"])
+        practice = summary["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        await self.click(practice)
+        await self.voice(message_id=503)
+        assessment, = self.requests("/assess")
+        self.assertIn(self.asr_text.encode(), self.calls("sendVoice")[-1]["caption"].encode())
+        self.assertIn(b'name="text"\r\n\r\n' + TH.encode(), assessment.content)
+        await self.text(RU)
+        self.assertEqual(len(self.requests("/v1/chat/completions")), 2)
+        self.assertEqual(len(self.requests("/smart_speaker")), 2)
+        self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 0)
+
+    async def test_dialogue_is_locked_even_for_ordinary_pilot_users(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog", OTHER)
+        self.assertIn("оплата не открыта", self.calls("sendMessage")[-1]["text"])
+        await self.click("dialog", OTHER)
+        await self.click(f"dlg:help:{'c' * 32}:0", OTHER)
+        self.assertIsNone(self.store.dialogue(OTHER))
+        self.assertFalse(self.backend_calls)
+
+    async def test_dialogue_retry_and_expiry_do_not_route_thai_voice_into_translation(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        self.thai_asr_text = ""
+        await self.voice()
+        self.assertIn("не разобрала", self.calls("sendMessage")[-1]["text"])
+        self.assertFalse(self.requests("/v1/chat/completions"))
+        self.thai_asr_text = DIALOGUE_HEARD
+        self.dialogue_fails = True
+        await self.voice()
+        self.assertIn("ответ сейчас не сложился", self.calls("sendMessage")[-1]["text"])
+        self.assertFalse(self.store.dialogue(ACCOUNT).history)
+        self.dialogue_fails = False
+        await self.voice()
+        self.assertEqual(len(self.store.dialogue(ACCOUNT).history), 1)
+        with patch("taika_bot.bot.time.time", return_value=time() + DIALOGUE_TTL + 1):
+            await self.voice()
+        self.assertIsNone(self.store.dialogue(ACCOUNT))
+        self.assertFalse(self.requests("/smart_speaker"))
+        self.assertEqual(len(self.requests("/v1/audio/transcriptions")), 3)
+
+    async def test_dialogue_cap_prevents_another_model_call(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        state = self.store.dialogue(ACCOUNT)
+        self.store.save_dialogue(ACCOUNT, replace(state, history=((DIALOGUE_HEARD, DIALOGUE_REPLY),) * DIALOGUE_TURNS))
+        await self.voice()
+        self.assertFalse(self.requests("/v1/chat/completions"))
+        self.assertFalse(self.requests("/v1/audio/transcriptions"))
+        self.assertIsNone(self.store.dialogue(ACCOUNT))
 
     async def test_failed_practice_reference_does_not_arm_practice(self):
         await self.text(RU, OTHER)
@@ -436,7 +556,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.text("Можно <чай> & кофе?")
         first_path, (first_ui_call, params) = self.backend_telegram_predecessors[0]
         self.assertEqual((first_path, first_ui_call), ("/smart_speaker", "sendMessage"))
-        self.assertIn(params["text"], BUILDING)
+        self.assertIn("у стойки", params["text"])
         self.assertTrue(params["disable_notification"])
         order = [name for name, _ in self.telegram.calls]
         self.assertLess(order.index("sendVoice"), order.index("deleteMessage"))
@@ -536,14 +656,15 @@ class UnitTest(unittest.TestCase):
 
     def test_speaker_reading_marks_syllables_inside_words_without_touching_reference(self):
         phrase = Phrase(RU, TH, "са↘-ват ↘—ди→ · кха↘")
-        self.assertEqual(reading(phrase), "са↘·ват↘·ди→ кха↘")
+        self.assertEqual(reading(phrase), f"са↘·ват↘·ди→{WORD_GAP}кха↘")
         self.assertEqual(phrase.phonetic, "са↘-ват ↘—ди→ · кха↘")
         self.assertEqual(display_pronunciation("ха→лло→‐а↗"), "ха→·лло→·а↗")
 
     def test_legacy_reading_joins_yang_ngai_only_when_the_thai_word_is_present(self):
         raw = "са↓-ват↓-ди→ пен→ янг→ нгай→ банг↘"
-        self.assertEqual(reading(Phrase(RU, "สวัสดีเป็นยังไงบ้าง", raw)), "са↓·ват↓·ди→ пен→ янг→·нгай→ банг↘")
-        self.assertIn("янг→ нгай→", reading(Phrase(RU, TH, raw)))
+        self.assertEqual(reading(Phrase(RU, "สวัสดีเป็นยังไงบ้าง", raw)),
+                         WORD_GAP.join(("са↓·ват↓·ди→", "пен→", "янг→·нгай→", "банг↘")))
+        self.assertIn(f"янг→{WORD_GAP}нгай→", reading(Phrase(RU, TH, raw)))
 
     def test_russian_display_normalization_is_conservative(self):
         self.assertEqual(display_russian(" привет как дела ? "), "Привет, как дела?")

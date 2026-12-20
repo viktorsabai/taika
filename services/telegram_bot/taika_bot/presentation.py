@@ -22,6 +22,7 @@ SENTENCE_END = re.compile(r"[.!?…]+[»”\")]*\s+| *\n+ *")
 ABBREVIATION = re.compile(r"(?:\b[а-яa-z]|\b(?:ул|г-н|д|кв|стр|корп|им|напр|руб))\.$", re.I)
 MAX_STEPS = 4
 THAI_BREAK_LOCK = Lock()
+WORD_GAP = "\u2002"  # A larger visual gap than the dot used between syllables.
 
 
 def request_steps(text: str) -> tuple[str, ...]:
@@ -88,7 +89,7 @@ def display_pronunciation(raw: str, *, thai: str = "") -> str:
 
 
 def reading(phrase: Phrase) -> str:
-    return display_pronunciation(phrase.phonetic, thai=phrase.thai)
+    return display_pronunciation(phrase.phonetic, thai=phrase.thai).replace(" ", WORD_GAP)
 
 
 def display_russian(raw: str) -> str:

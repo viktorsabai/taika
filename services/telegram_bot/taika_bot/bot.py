@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import re
+import time
 from contextlib import asynccontextmanager, nullcontext, suppress
+from dataclasses import replace
 from datetime import timedelta
 from html import escape, unescape
 from uuid import uuid4
@@ -16,7 +18,8 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from .api import Part, Phrase, ServiceError, Services
 from .card import CardMode, render_card
 from .config import Config
-from .presentation import display_russian, phrase_caption, reading, request_steps, tone_feedback, word_breakdown
+from .dialogue import DIALOGUE_HINTS, DIALOGUE_TTL, DIALOGUE_TURNS, OPENING, Dialogue, has_thai
+from .presentation import display_russian, phrase_caption, reading, request_steps, spaced_thai, tone_feedback, word_breakdown
 from .store import SavedPhrase, Store, bangkok_day
 
 LOG = logging.getLogger(__name__)
@@ -36,12 +39,30 @@ BUILDING = (
     "☝️ Собираю фразу. Сейчас скажем словами, а не руками.",
 )
 LISTENING = "🎙 Ну-ка, что ты хочешь сказать?"
+WAIT_CUE_SECONDS = 4
+SENSITIVE = re.compile(r"\b(?:бол(?:ит|ьн|ь)|врач|больниц|скорая|полици|помогите|авари|паспорт|аллерги)", re.I)
+TOPIC_CUES = (
+    (re.compile(r"аэропорт|самол[её]т|рейс|вылет", re.I), (
+        "✈️ В аэропорт? Сейчас подберу слова, чтобы не пришлось объясняться на пальцах.",
+        "Ещё секунда. Фразу собираю, чемодан — это уже к тебе.",
+        "Почти. Хочу дать тебе и слова, и голос.",
+    )),
+    (re.compile(r"\b(?:кофе|чай|чая|чаю|заказ\w*|меню)\b", re.I), (
+        "☕ Так, у стойки сейчас разберёмся. Собираю фразу.",
+        "Один момент. Подберу слова, которые удобно сказать вслух.",
+    )),
+    (re.compile(r"такси|водител|тук[ -]?тук", re.I), (
+        "🚕 Тайка на связи. Подберу слова, чтобы с водителем не пришлось объясняться руками.",
+        "Ещё немного, сверяю фразу.",
+    )),
+)
 SERVICE_MESSAGES = {
     "translate": "Фраза пока не складывается. Давай ещё раз, можно покороче.",
     "transcribe": "Не разобрала голосовое. Ну-ка ещё раз, ближе к микрофону. Или напиши.",
     "tts": "Я пока без голоса. Пришли фразу ещё раз, попробую озвучить.",
     "words": "Слова пока не сложились в разбор. Нажми ещё раз, я попробую.",
     "assess": "Не смогла проверить запись. Скажи ещё раз, не торопись.",
+    "dialogue": "Я на связи, но ответ сейчас не сложился. Попробуй сказать ещё раз.",
 }
 
 
@@ -55,6 +76,36 @@ def _app_button() -> InlineKeyboardButton:
 
 def _caption_size(html: str) -> int:
     return len(unescape(re.sub(r"</?b>", "", html)).encode("utf-16-le")) // 2
+
+
+def translation_cues(ru: str, message_id: int) -> tuple[str, ...]:
+    if SENSITIVE.search(ru):
+        return "Тут важна точность. Собираю фразу по-тайски.", "Ещё немного, готовлю озвучку."
+    for pattern, cues in TOPIC_CUES:
+        if pattern.search(ru):
+            return cues
+    return BUILDING[message_id % len(BUILDING)], "Ещё немного. Хочу дать тебе и фразу, и голос."
+
+
+@asynccontextmanager
+async def waiting_cues(status: Message, cues: tuple[str, ...], *, update_now: bool = False):
+    async def rotate() -> None:
+        for cue in cues:
+            await asyncio.sleep(WAIT_CUE_SECONDS)
+            with suppress(TelegramError):
+                await status.edit_text(cue)
+
+    if update_now:
+        with suppress(TelegramError):
+            await status.edit_text(cues[0])
+        cues = cues[1:]
+    task = asyncio.create_task(rotate())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineKeyboardMarkup:
@@ -97,6 +148,10 @@ class TaikaBot:
     def _has_full_access(self, user_id: int) -> bool:
         return user_id == self.config.owner_user_id or user_id in self.config.pilot_user_ids
 
+    def _can_dialogue(self, user_id: int) -> bool:
+        # Owner-only evaluation until Telegram payments grant a real entitlement.
+        return user_id == self.config.owner_user_id
+
     def _settings(self, user_id: int, *, show_app: bool = True) -> tuple[str, InlineKeyboardMarkup]:
         female = self.store.politeness(user_id) == "female"
         ending = (
@@ -107,7 +162,8 @@ class TaikaBot:
                     style="primary" if female else None),
             _button("Мужчина · кхрап" if female else "✓ Мужчина · кхрап", "style:male",
                     style=None if female else "primary"),
-        ], [_button("Мой доступ", "plan")]]
+        ], [_button("Диалог с Тайкой" if self._can_dialogue(user_id) else "🔒 Диалог с Тайкой", "dialog"),
+            _button("Мой доступ", "plan")]]
         if show_app:
             rows.append([_app_button()])
         return f"<b>Я говорю как</b>\nВ конце фразы: {ending}.", InlineKeyboardMarkup(rows)
@@ -116,6 +172,7 @@ class TaikaBot:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
             self.store.clear_practice(user_id)
+            self.store.clear_dialogue(user_id)
             label, markup = self._settings(user_id, show_app=False)
             await message.reply_text(f"{START}\n\n{label}", parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -167,6 +224,10 @@ class TaikaBot:
     async def cancel(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
+            if self.store.dialogue(user_id):
+                self.store.clear_dialogue(user_id)
+                await message.reply_text("Вышли из диалога. Снова могу переводить твои фразы по одной.")
+                return
             self.store.clear_practice(user_id)
             await message.reply_text("Ладно, без репетиции. Что ещё хочешь сказать по-тайски?")
 
@@ -200,6 +261,14 @@ class TaikaBot:
             if self.store.handled(user_id, message.message_id):
                 return
             try:
+                dialog = self.store.dialogue(user_id)
+                if dialog:
+                    if not self._can_dialogue(user_id) or self._dialogue_expired(dialog):
+                        self.store.clear_dialogue(user_id)
+                        await message.reply_text("Диалог закрыт. Чтобы поговорить снова, набери /dialog.")
+                    elif message.message_id > dialog.last_input:
+                        await self._dialogue_input(message, user_id, dialog)
+                    return
                 practice_id = self.store.practice(user_id)
                 if message.voice and practice_id:
                     await self._practice(message, user_id, practice_id)
@@ -209,6 +278,173 @@ class TaikaBot:
                     await self._translate(message, user_id)
             except ServiceError as exc:
                 await message.reply_text(SERVICE_MESSAGES[exc.step])
+
+    @staticmethod
+    def _dialogue_expired(state: Dialogue) -> bool:
+        return time.time() - state.updated_at >= DIALOGUE_TTL
+
+    @staticmethod
+    def _dialogue_buttons(state: Dialogue, *, show_meaning: bool = True) -> InlineKeyboardMarkup:
+        key = f"{state.id}:{len(state.history)}"
+        row = [_button("Что ты сказала?", f"dlg:meaning:{key}")] if show_meaning else []
+        if len(state.history) < DIALOGUE_TURNS and state.hints_used < DIALOGUE_HINTS:
+            row.append(_button("Как сказать?", f"dlg:help:{key}"))
+        rows = [row] if row else []
+        rows.append([_button("Закончить диалог", f"dlg:end:{key}")])
+        return InlineKeyboardMarkup(rows)
+
+    async def dialog(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        user_id, message = update.effective_user.id, update.effective_message
+        async with self._lock(user_id):
+            try:
+                await self._open_dialogue(message, user_id)
+            except ServiceError as exc:
+                await message.reply_text(SERVICE_MESSAGES[exc.step])
+
+    async def _open_dialogue(self, message: Message, user_id: int) -> None:
+        if not self._can_dialogue(user_id):
+            await message.reply_text(
+                "🔒 Диалог с Тайкой будет отдельной платной функцией. Пока оплата не открыта. "
+                "Переводить фразы по-прежнему можно в этом чате."
+            )
+            return
+        state = self.store.dialogue(user_id)
+        if state and not self._dialogue_expired(state):
+            if state.help_pending:
+                await self._dialogue_help_prompt(message, state)
+            else:
+                text = ("Нажми «Закончить диалог», и подведём итог." if len(state.history) == DIALOGUE_TURNS
+                        else "Мы ещё разговариваем. Присылай реплику по-тайски или нажми «Как сказать?».")
+                await message.reply_text(text, reply_markup=self._dialogue_buttons(state))
+            return
+        self.store.clear_practice(user_id)
+        self.store.clear_dialogue(user_id)
+        state = Dialogue(uuid4().hex)
+        async with progress(message, "Сейчас поздороваюсь…"):
+            await self._dialogue_voice(
+                message, state.latest, self._dialogue_buttons(state),
+                "Я начну, а ты ответь голосовым по-тайски. Если застрянешь, я рядом.",
+            )
+        self.store.save_dialogue(user_id, state)
+
+    async def _dialogue_voice(
+        self, message: Message, phrase: Phrase, markup: InlineKeyboardMarkup, instruction: str, *, hint: bool = False,
+    ) -> None:
+        russian = f"{escape(display_russian(phrase.ru))}\n\n" if hint else ""
+        caption = f"{russian}<b>{escape(reading(phrase))}</b>\n{escape(spaced_thai(phrase.thai))}\n\n{instruction}"
+        if _caption_size(caption) > 1024 or len(phrase.thai) > 400:
+            raise ServiceError("dialogue")
+        audio = await self.services.speak(phrase.thai)
+        await message.reply_voice(
+            InputFile(audio, filename="taika.mp3"), caption=caption,
+            parse_mode=ParseMode.HTML, reply_markup=markup,
+        )
+
+    async def _dialogue_input(self, message: Message, user_id: int, state: Dialogue) -> None:
+        if len(state.history) >= DIALOGUE_TURNS:
+            await self._finish_dialogue(message, user_id, state)
+            return
+        help_mode = state.help_pending
+        cue = "Подбираю, как это сказать…" if help_mode else "Слушаю тебя…"
+        async with progress(message, cue):
+            if message.voice:
+                audio = await self._download_voice(message)
+                if audio is None:
+                    return
+                text = await self.services.transcribe(audio, language="ru" if help_mode else "th")
+            else:
+                text = message.text
+            text = " ".join(text.split())
+            if help_mode:
+                if not re.search(r"[а-яё]", text, re.I):
+                    await message.reply_text("Скажи по-русски, что хочешь ответить, и я подскажу.")
+                    return
+                ru = await self._validate_ru(message, text)
+                if ru is None:
+                    return
+                hint = await self.services.translate(ru, self.store.politeness(user_id))
+                next_state = replace(
+                    state, hint=hint, help_pending=False, hints_used=state.hints_used + 1,
+                    last_input=message.message_id,
+                )
+                await self._dialogue_voice(
+                    message, hint, self._dialogue_buttons(next_state, show_meaning=False),
+                    "Теперь скажи это мне по-тайски. Мы на том же месте.", hint=True,
+                )
+            else:
+                if not has_thai(text):
+                    await message.reply_text(
+                        "Я не разобрала. Попробуй по-тайски ещё раз. Застрял? Жми «Как сказать?».",
+                        reply_markup=self._dialogue_buttons(state),
+                    )
+                    return
+                if len(text) > RUSSIAN_LIMIT:
+                    await message.reply_text("Давай покороче: одну мысль за реплику.")
+                    return
+                reply = await self.services.dialogue_turn(OPENING.thai, state.history, text)
+                next_state = replace(
+                    state, latest=reply, history=(*state.history, (text, reply.thai)), last_input=message.message_id,
+                )
+                tail = ("На этом остановимся? Нажми «Закончить диалог»." if len(next_state.history) == DIALOGUE_TURNS
+                        else "Твой ход.")
+                await self._dialogue_voice(message, reply, self._dialogue_buttons(next_state), tail)
+        self.store.save_dialogue(user_id, next_state)
+
+    async def dialog_end(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        user_id, message = update.effective_user.id, update.effective_message
+        async with self._lock(user_id):
+            state = self.store.dialogue(user_id)
+            if state is None or not self._can_dialogue(user_id) or self._dialogue_expired(state):
+                self.store.clear_dialogue(user_id)
+                await message.reply_text("Диалог сейчас не открыт. Для нового разговора набери /dialog.")
+                return
+            await self._finish_dialogue(message, user_id, state)
+
+    async def _finish_dialogue(self, message: Message, user_id: int, state: Dialogue) -> None:
+        if not state.history and state.hint is None:
+            await message.reply_text("На сегодня только поздоровались. Снова перевожу фразы.")
+        else:
+            phrase = state.hint or state.latest
+            phrase_id = uuid4().hex
+            hints = f" Подсказок по-русски: <b>{state.hints_used}</b>." if state.hints_used else ""
+            summary = await message.reply_text(
+                f"На этом остановимся. Тайских реплик от тебя: <b>{len(state.history)}</b>.{hints}"
+                f"\n\nХочешь закрепить одну фразу? <b>{escape(display_russian(phrase.ru))}</b>"
+                "\n\nЯ снова в режиме перевода.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[_button("Сказать самому", f"practice:{phrase_id}")]]),
+            )
+            self.store.delivered(user_id, summary.message_id, SavedPhrase(phrase_id, phrase), None)
+        self.store.clear_dialogue(user_id)
+
+    async def _dialogue_callback(self, message: Message, user_id: int, value: str) -> None:
+        action, dialogue_id, revision = value.split(":")
+        state = self.store.dialogue(user_id)
+        if not self._can_dialogue(user_id) or state is None or self._dialogue_expired(state):
+            await message.reply_text("Этот диалог уже не открыт. Для нового разговора набери /dialog.")
+            return
+        if dialogue_id != state.id or int(revision) != len(state.history):
+            await message.reply_text("Это кнопка от старой реплики. Нужные кнопки — под последним голосовым.")
+            return
+        if action == "meaning":
+            await message.reply_text(f"Я сказала: «{display_russian(state.latest.ru)}»")
+        elif action == "end":
+            await self._finish_dialogue(message, user_id, state)
+        elif action == "back":
+            self.store.save_dialogue(user_id, replace(state, help_pending=False))
+            await message.reply_text("Хорошо, остаёмся на тайском.", reply_markup=self._dialogue_buttons(state))
+        elif action == "help" and len(state.history) < DIALOGUE_TURNS and state.hints_used < DIALOGUE_HINTS:
+            await self._dialogue_help_prompt(message, state)
+            self.store.save_dialogue(user_id, replace(state, help_pending=True))
+
+    @staticmethod
+    async def _dialogue_help_prompt(message: Message, state: Dialogue) -> None:
+        key = f"{state.id}:{len(state.history)}"
+        await message.reply_text(
+            "Скажи или напиши по-русски, что хочешь ответить. Возьмём только эту реплику.",
+            reply_markup=InlineKeyboardMarkup([[_button("Назад на тайский", f"dlg:back:{key}")],
+                                               [_button("Закончить диалог", f"dlg:end:{key}")]]),
+        )
 
     async def _translate(self, message: Message, user_id: int) -> None:
         day = bangkok_day()
@@ -222,7 +458,6 @@ class TaikaBot:
             )
             return
         politeness = self.store.politeness(user_id)
-        cue = BUILDING[message.message_id % len(BUILDING)]
         if message.voice:
             async with progress(message, LISTENING) as status:
                 voice = await self._download_voice(message)
@@ -231,15 +466,16 @@ class TaikaBot:
                 ru = await self._validate_ru(message, await self.services.transcribe(voice))
                 if ru is None:
                     return
-                with suppress(TelegramError):
-                    await status.edit_text(cue)
-                await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+                async with waiting_cues(status, translation_cues(ru, message.message_id), update_now=True):
+                    await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         else:
             ru = await self._validate_ru(message, message.text)
             if ru is None:
                 return
-            async with progress(message, cue):
-                await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+            cue, *followups = translation_cues(ru, message.message_id)
+            async with progress(message, cue) as status:
+                async with waiting_cues(status, tuple(followups)):
+                    await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
 
     @staticmethod
     async def _validate_ru(message: Message, text: str) -> str | None:
@@ -358,6 +594,12 @@ class TaikaBot:
         if action == "plan":
             await self._show_plan(message, user_id)
             return
+        if action == "dialog":
+            await self._open_dialogue(message, user_id)
+            return
+        if action == "dlg":
+            await self._dialogue_callback(message, user_id, value)
+            return
         phrase_id, separator, slot = value.partition(":")
         index = int(slot) if slot.isdigit() else 0
         item = self.store.phrase(user_id, phrase_id)
@@ -435,12 +677,15 @@ def register(application: Application, bot: TaikaBot) -> None:
     application.add_handler(CommandHandler("plan", bot.plan, filters=private))
     application.add_handler(CommandHandler("cancel", bot.cancel, filters=private))
     application.add_handler(CommandHandler("app", bot.app, filters=private))
+    application.add_handler(CommandHandler("dialog", bot.dialog, filters=private))
+    application.add_handler(CommandHandler("dialog_end", bot.dialog_end, filters=private))
     application.add_handler(MessageHandler(private & ~filters.COMMAND & (filters.TEXT | filters.VOICE), bot.input))
     application.add_handler(MessageHandler(private, bot.unsupported))
     application.add_handler(CallbackQueryHandler(
         bot.callback, pattern=re.compile(
             r"^(?:(?:replay|words):[0-9a-f]{32}|card:[0-9a-f]{32}(?::(?:say|show))?|practice:[0-9a-f]{32}(?::[0-3])?|"
-            r"listen:[0-9a-f]{32}:[0-3]|style:(?:female|male)|plan)\Z"
+            r"listen:[0-9a-f]{32}:[0-3]|style:(?:female|male)|plan|dialog|"
+            r"dlg:(?:help|meaning|back|end):[0-9a-f]{32}:[0-8])\Z"
         )
     ))
     application.add_error_handler(on_error)
@@ -453,6 +698,8 @@ async def setup_commands(application: Application) -> None:
         BotCommand("plan", "Мой доступ и лимит"),
         BotCommand("cancel", "Отменить проверку"),
         BotCommand("app", "Taika для iPhone"),
+        BotCommand("dialog", "Диалог с Тайкой"),
+        BotCommand("dialog_end", "Закончить диалог"),
     ])
 
 
