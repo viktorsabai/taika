@@ -1,0 +1,1 @@
+"""Standalone Taika Telegram bot."""

@@ -1,0 +1,28 @@
+name: Taika Telegram pilot
+
+on:
+  pull_request:
+    paths:
+      - "services/telegram_bot/**"
+      - ".github/workflows/telegram-bot-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  telegram-bot:
+    name: Build and test the Telegram bot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the bot image
+        run: docker build --tag taika-telegram-test services/telegram_bot
+      - name: Test with fake Telegram and Taika APIs
+        run: |
+          docker run --rm --network none \
+            -e PTB_TIMEDELTA=1 \
+            -v "$GITHUB_WORKSPACE/services/telegram_bot/tests:/app/tests:ro" \
+            taika-telegram-test python -m unittest discover -s tests -v

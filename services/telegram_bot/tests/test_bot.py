@@ -1,0 +1,332 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from time import time
+from unittest.mock import patch
+
+import httpx
+from PIL import Image
+from telegram import Update
+from telegram.ext import Application
+from telegram.request import BaseRequest
+
+from taika_bot.api import Phrase, Services
+from taika_bot.bot import NO_TONE, TaikaBot, assessment_text, register
+from taika_bot.card import render_card
+from taika_bot.config import Config
+from taika_bot.store import PRACTICE_TTL, Store, bangkok_day
+
+OGG = b"OggS fake incoming Telegram voice"
+MP3 = b"ID3 fake Taika pronunciation"
+RU = "Здравствуйте"
+TH = "สวัสดีค่ะ"
+READING = "са↘-ват↘-ди→ кха↘"
+ACCOUNT = 42
+OTHER = 43
+
+
+def account(user_id):
+    return {"id": user_id, "is_bot": False, "first_name": "Pilot"}
+
+
+def message(user_id, message_id, **kwargs):
+    return {
+        "message_id": message_id, "date": 1700000000,
+        "chat": {"id": user_id, "type": "private"}, **kwargs,
+    }
+
+
+class TelegramStub(BaseRequest):
+    read_timeout = 5
+
+    def __init__(self):
+        self.calls = []
+        self.uploads = []
+        self.file_id_fails = False
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        name = url.rsplit("/", 1)[-1]
+        params = request_data.parameters if request_data else {}
+        self.calls.append((name, params))
+        if request_data:
+            self.uploads.extend(request_data.multipart_data.values())
+        uid = params.get("chat_id", ACCOUNT)
+        if name == "getMe":
+            result = {"id": 100, "is_bot": True, "first_name": "Taika", "username": "TaikaTestBot"}
+        elif name == "getFile":
+            result = {"file_id": "input", "file_unique_id": "input", "file_path": "voice.oga"}
+        elif name == "voice.oga":
+            return 200, OGG
+        elif name == "sendVoice":
+            if params.get("voice") == "taika-file" and self.file_id_fails:
+                status = {"ok": False, "error_code": 400, "description": "Bad Request: wrong file identifier"}
+                return 400, json.dumps(status).encode()
+            result = message(uid, 1000, voice={"file_id": "taika-file", "file_unique_id": "taika", "duration": 1})
+        elif name in {"sendMessage", "sendPhoto", "editMessageText"}:
+            result = message(uid, 1001)
+        elif name == "answerCallbackQuery":
+            result = True
+        else:
+            raise AssertionError(f"Unexpected Telegram call: {name}")
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+class BotTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = Path(self.temp.name) / "taika.db"
+        self.config = Config("123:dummy", "mock-key", db_path=self.db, daily_limit=1,
+                             pilot_user_ids=frozenset({OTHER}))
+        self.store = Store(self.db)
+        self.backend_calls = []
+        self.tts_fails = False
+        self.assess_fails = False
+        self.has_parts = True
+        self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.backend))
+        self.telegram = TelegramStub()
+        self.app = Application.builder().token(self.config.bot_token).request(self.telegram).updater(None).build()
+        self.bot = TaikaBot(self.config, Services(
+            self.client, self.config.api_base, self.config.openai_key, self.config.asr_model
+        ), self.store)
+        register(self.app, self.bot)
+        await self.app.initialize()
+        self.update_id = 0
+
+    async def asyncTearDown(self):
+        await self.app.shutdown()
+        await self.client.aclose()
+        self.store.close()
+        self.temp.cleanup()
+
+    def backend(self, request):
+        path = request.url.path
+        self.backend_calls.append((path, request))
+        if path == "/smart_speaker":
+            payload = json.loads(request.content)
+            if payload["text_ru"] == "Где аптека?":
+                return httpx.Response(200, json={
+                    "thai": "ร้านขายยาอยู่ที่ไหนคะ",
+                    "phonetic": "ран↗ кхай↗-йа→ ю↘ тхи↘-най↗ кха↗",
+                    "parts": [],
+                })
+            politeness = payload["politeness"]
+            return httpx.Response(200, json={
+                "thai": TH if politeness == "female" else "สวัสดีครับ",
+                "phonetic": READING if politeness == "female" else "са↘-ват↘-ди→ кхрап↗",
+                "parts": [{"p": "са↘-ват↘-ди→", "m": "здравствуйте"}] if self.has_parts else [],
+            })
+        if path == "/tts":
+            return httpx.Response(503) if self.tts_fails else httpx.Response(
+                200, content=MP3, headers={"content-type": "audio/mpeg"}
+            )
+        if path == "/phrase_parts":
+            return httpx.Response(200, json={"parts": [{"p": READING, "m": "приветствие"}]})
+        if path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": f" {RU} "})
+        if path == "/assess":
+            if self.assess_fails:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"total_score": 79, "syllables": [
+                {"tone_expected": "Falling", "tone_actual": "Mid", "tone_score": 79},
+            ]})
+        raise AssertionError(f"Unexpected service call: {path}")
+
+    async def update(self, **payload):
+        self.update_id += 1
+        await self.app.process_update(Update.de_json({"update_id": self.update_id, **payload}, self.app.bot))
+
+    async def text(self, text, user=ACCOUNT, message_id=None):
+        extra = {"entities": [{"type": "bot_command", "offset": 0, "length": len(text)}]} if text.startswith("/") else {}
+        await self.update(message=message(user, message_id or self.update_id + 1,
+                                          text=text, **{"from": account(user)}, **extra))
+
+    async def voice(self, user=ACCOUNT, duration=2, message_id=None):
+        await self.update(message=message(
+            user, message_id or self.update_id + 1, **{"from": account(user)},
+            voice={"file_id": "input", "file_unique_id": "input", "duration": duration, "file_size": len(OGG)}
+        ))
+
+    async def click(self, data, user=ACCOUNT, old_text=None):
+        await self.update(callback_query={
+            "id": str(self.update_id + 1), "from": account(user), "chat_instance": "chat",
+            "data": data, "message": message(user, 1000, text=old_text) if old_text else message(user, 1000),
+        })
+
+    def calls(self, method):
+        return [params for name, params in self.telegram.calls if name == method]
+
+    def requests(self, path):
+        return [request for name, request in self.backend_calls if name == path]
+
+    def actions(self):
+        return [button["callback_data"]
+                for row in self.calls("sendVoice")[-1]["reply_markup"]["inline_keyboard"] for button in row]
+
+    async def test_start_settings_and_free_phrase(self):
+        await self.text("/start")
+        start = self.calls("sendMessage")[-1]["text"]
+        self.assertIn("я говорю как: женщина", start.lower())
+        await self.click("style:male", old_text=start)
+        self.assertIn("мужчина", self.calls("editMessageText")[-1]["text"])
+        await self.text(RU)
+        self.assertEqual(json.loads(self.requests("/smart_speaker")[0].content), {"text_ru": RU, "politeness": "male"})
+        self.assertEqual(self.calls("sendVoice")[0]["caption"], f"{RU}\n\nสวัสดีครับ\nса↘-ват↘-ди→ кхрап↗")
+        self.assertEqual(self.telegram.uploads[0][:2], ("taika.mp3", MP3))
+        self.assertEqual(len(self.actions()), 3)
+        self.assertFalse(self.calls("sendPhoto"))
+
+    async def test_free_replay_words_and_paywall_still_work_after_quota(self):
+        await self.text(RU)
+        replay, words, practice = self.actions()
+        await self.text("Где аптека?")
+        self.assertIn("Лимит на сегодня закончился", self.calls("sendMessage")[-1]["text"])
+        await self.click(replay)
+        self.assertEqual(self.calls("sendVoice")[-1]["voice"], "taika-file")
+        await self.click(words)
+        self.assertIn("са↘-ват↘-ди→ — здравствуйте", self.calls("sendMessage")[-1]["text"])
+        await self.click(practice)
+        self.assertIn("Оплата пока не подключена", self.calls("sendMessage")[-1]["text"])
+        await self.click(practice.replace("practice:", "card:"))
+        self.assertFalse(self.calls("sendPhoto"))
+        self.assertEqual(len(self.backend_calls), 2)
+        self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 1)
+
+    async def test_russian_ogg_transcribed_and_sent_to_the_same_flow(self):
+        await self.voice()
+        asr = self.requests("/v1/audio/transcriptions")[0]
+        self.assertEqual(asr.headers["authorization"], "Bearer mock-key")
+        self.assertIn(b'filename="request.ogg"', asr.content)
+        self.assertIn(b'name="language"\r\n\r\nru\r\n', asr.content)
+        self.assertIn(OGG, asr.content)
+        translation = self.requests("/smart_speaker")[0]
+        self.assertNotIn("authorization", translation.headers)
+        self.assertEqual(json.loads(translation.content), {"text_ru": RU, "politeness": "female"})
+        self.assertEqual(json.loads(self.requests("/tts")[0].content), {"text_th": TH})
+        self.assertEqual(self.calls("sendVoice")[0]["caption"], f"{RU}\n\n{TH}\n{READING}")
+
+    async def test_pilot_voice_assesses_selected_phrase_and_card_is_separate(self):
+        await self.text(RU, OTHER)
+        _, _, practice, card = self.actions()
+        await self.text("Где аптека?", OTHER)
+        self.assertEqual(len(self.calls("sendPhoto")), 2)
+        photo = next(data for filename, data, _ in self.telegram.uploads if filename == "taika.png")
+        with Image.open(BytesIO(photo)) as image:
+            image.verify()
+        await self.click(card, OTHER)
+        self.assertEqual(len(self.calls("sendPhoto")), 3)
+        await self.click(practice, OTHER)
+        self.assertIn(READING, self.calls("sendMessage")[-1]["text"])
+        self.store.close()
+        self.bot.store = self.store = Store(self.db)
+        await self.voice(OTHER, message_id=500)
+        assessment = self.requests("/assess")[0].content
+        self.assertIn(b'filename="practice.ogg"', assessment)
+        self.assertIn(b'name="text"\r\n\r\n' + TH.encode(), assessment)
+        self.assertIn(b'name="phonetic"\r\n\r\n' + READING.encode(), assessment)
+        self.assertIn(OGG, assessment)
+        self.assertIn("нужен нисходящий тон", self.calls("sendMessage")[-1]["text"])
+        self.assertFalse(self.requests("/v1/audio/transcriptions"))
+        await self.voice(OTHER, message_id=500)
+        self.assertEqual(len(self.requests("/assess")), 1)
+        await self.voice(OTHER)
+        self.assertEqual(len(self.requests("/v1/audio/transcriptions")), 1)
+        self.assertEqual(self.store.used(OTHER, bangkok_day()), 0)
+
+    async def test_practice_retries_and_can_be_cancelled(self):
+        await self.text(RU, OTHER)
+        practice = self.actions()[2]
+        await self.click(practice, OTHER)
+        self.assess_fails = True
+        await self.voice(OTHER)
+        self.assertIn("Попробуй произнести фразу ещё раз", self.calls("sendMessage")[-1]["text"])
+        self.assess_fails = False
+        await self.voice(OTHER)
+        self.assertEqual(len(self.requests("/assess")), 2)
+        await self.click(practice, OTHER)
+        await self.text("/cancel", OTHER)
+        await self.voice(OTHER)
+        self.assertEqual(len(self.requests("/assess")), 2)
+        self.assertEqual(len(self.requests("/v1/audio/transcriptions")), 1)
+
+    async def test_expired_practice_does_not_send_thai_to_russian_asr(self):
+        await self.text(RU, OTHER)
+        await self.click(self.actions()[2], OTHER)
+        with patch("taika_bot.store.time.time", return_value=time() + PRACTICE_TTL + 1):
+            await self.voice(OTHER)
+        self.assertIn("Время для проверки вышло", self.calls("sendMessage")[-1]["text"])
+        self.assertFalse(self.requests("/assess"))
+        self.assertFalse(self.requests("/v1/audio/transcriptions"))
+
+    async def test_fallback_words_cached_and_callbacks_owned_by_user(self):
+        self.has_parts = False
+        await self.text(RU)
+        replay, words, _ = self.actions()
+        await self.click(words, OTHER)
+        self.assertIn("Эта фраза больше не доступна", self.calls("sendMessage")[-1]["text"])
+        await self.click(words)
+        await self.click(words)
+        request, = self.requests("/phrase_parts")
+        self.assertEqual(json.loads(request.content), {"text_ru": RU, "text_th": TH, "phonetic": READING})
+        self.telegram.file_id_fails = True
+        await self.click(replay)
+        self.assertEqual(len(self.requests("/tts")), 2)
+
+    async def test_invalid_inputs_and_failed_tts_do_not_spend_quota(self):
+        await self.voice(duration=31)
+        await self.text("а" * 121)
+        self.assertFalse(self.calls("getFile"))
+        self.assertFalse(self.backend_calls)
+        self.tts_fails = True
+        await self.text(RU, message_id=600)
+        self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 0)
+        self.tts_fails = False
+        await self.text(RU, message_id=600)
+        await self.text(RU, message_id=600)
+        self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 1)
+        self.assertEqual(len(self.calls("sendVoice")), 1)
+
+    async def test_quota_is_persistent_and_new_bangkok_day_resets_it(self):
+        with patch("taika_bot.bot.bangkok_day", return_value="2026-12-20"):
+            await self.text(RU)
+            self.store.close()
+            self.bot.store = self.store = Store(self.db)
+            await self.text(RU)
+            self.assertEqual(len(self.calls("sendVoice")), 1)
+        with patch("taika_bot.bot.bangkok_day", return_value="2026-12-21"):
+            await self.text(RU)
+            self.assertEqual(len(self.calls("sendVoice")), 2)
+            self.assertEqual(self.store.used(ACCOUNT, "2026-12-21"), 1)
+
+    async def test_concurrent_updates_do_not_overspend_the_last_free_phrase(self):
+        await asyncio.gather(self.text(RU, message_id=100), self.text(RU, message_id=101))
+        self.assertEqual(len(self.requests("/smart_speaker")), 1)
+        self.assertEqual(len(self.calls("sendVoice")), 1)
+        self.assertIn("Лимит на сегодня закончился", self.calls("sendMessage")[-1]["text"])
+
+
+class UnitTest(unittest.TestCase):
+    def test_calendar_boundary_at_bangkok_midnight(self):
+        self.assertEqual(bangkok_day(datetime(2026, 12, 20, 16, 59, tzinfo=timezone.utc)), "2026-12-20")
+        self.assertEqual(bangkok_day(datetime(2026, 12, 20, 17, 0, tzinfo=timezone.utc)), "2026-12-21")
+
+    def test_silence_is_not_scored_as_a_wrong_tone(self):
+        self.assertEqual(assessment_text({"total_score": 0, "syllables": [
+            {"tone_expected": "Mid", "tone_actual": None, "tone_score": None}
+        ]}), NO_TONE)
+
+    def test_card_wraps_long_thai_and_cyrillic(self):
+        raw = render_card(Phrase("Где аптека? " * 10, TH * 30, f"{READING} " * 15),
+                          Config.latin_font, Config.thai_font)
+        with Image.open(BytesIO(raw)) as image:
+            self.assertGreater(image.height, 940)
+            self.assertLessEqual(image.width + image.height, 10000)
