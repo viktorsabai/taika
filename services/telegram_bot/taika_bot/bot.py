@@ -12,9 +12,9 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .api import Phrase, ServiceError, Services
-from .card import render_card
+from .card import CardMode, render_card
 from .config import Config
-from .presentation import display_pronunciation, phrase_caption, reading, request_steps, tone_feedback
+from .presentation import display_pronunciation, display_russian, phrase_caption, reading, request_steps, tone_feedback
 from .store import SavedPhrase, Store, bangkok_day
 
 LOG = logging.getLogger(__name__)
@@ -52,13 +52,10 @@ def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineK
          _button("Сказать самому" if full_access else "🔒 Сказать самому", f"practice:{phrase_id}",
                  style="primary" if full_access else None)],
     ]
-    secondary = []
     if len(phrase.thai.encode("utf-16-le")) // 2 <= 256:
-        secondary.append(InlineKeyboardButton("Копировать Thai", copy_text=CopyTextButton(phrase.thai)))
+        rows.append([InlineKeyboardButton("Копировать тайский", copy_text=CopyTextButton(phrase.thai))])
     if full_access:
-        secondary.append(_button("Карточка", f"card:{phrase_id}"))
-    if secondary:
-        rows.append(secondary)
+        rows.append([_button("Сказать", f"card:{phrase_id}:say"), _button("Показать", f"card:{phrase_id}:show")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -280,29 +277,29 @@ class TaikaBot:
             if voice is None:
                 return
             result = await self.services.assess(item.segments[index], voice)
-        buttons = [
+        rows = [[
             _button("Эталон ▶", f"listen:{item.id}:{index}"),
             _button("Повторить", f"practice:{item.id}:{index}"),
-        ]
+        ]]
         if index + 1 < len(item.segments):
-            buttons.append(_button("Дальше", f"practice:{item.id}:{index + 1}", style="primary"))
+            rows.append([_button("Следующая реплика →", f"practice:{item.id}:{index + 1}", style="primary")])
         feedback = tone_feedback(result)
         for page, text in enumerate(feedback):
             await message.reply_text(
                 text, parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([buttons]) if page == len(feedback) - 1 else None,
+                reply_markup=InlineKeyboardMarkup(rows) if page == len(feedback) - 1 else None,
             )
         self.store.clear_practice(user_id, message.message_id)
 
-    async def _send_card(self, message: Message, steps: tuple[Phrase, ...]) -> None:
+    async def _send_card(self, message: Message, steps: tuple[Phrase, ...], mode: CardMode = "say") -> None:
         try:
             image = await asyncio.to_thread(
-                render_card, steps, self.config.latin_font, self.config.thai_font, self.config.reading_font
+                render_card, steps, self.config.latin_font, self.config.thai_font, self.config.reading_font, mode=mode,
             )
-            await message.reply_photo(InputFile(image, filename="taika.png"))
+            await message.reply_photo(InputFile(image, filename=f"taika-{mode}.png"))
         except (OSError, ValueError, TelegramError) as exc:
             LOG.warning("Card failed (%s)", type(exc).__name__)
-            await message.reply_text("Не получилось отправить картинку. Нажми «Карточка» под фразой ещё раз.")
+            await message.reply_text("Не получилось отправить карточку. Попробуй ещё раз под фразой.")
 
     async def callback(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -359,12 +356,14 @@ class TaikaBot:
                         parts = await self.services.words(step)
                     if parts:
                         self.store.set_parts(item, position, parts)
-                lines = "\n".join(f"{display_pronunciation(part.reading)} · {part.meaning}" for part in parts)
-                title = f"{position + 1}. {step.ru}\n\n" if item.steps else ""
+                lines = "\n".join(
+                    f"{display_pronunciation(part.reading, thai=step.thai)} · {part.meaning}" for part in parts
+                )
+                title = f"{position + 1}. {display_russian(step.ru)}\n\n" if item.steps else ""
                 await message.reply_text(title + (lines[:2000] if lines else "Для этой реплики пока нет разбора."))
         elif action == "practice":
             if item.steps and not separator:
-                options = [[_button(f"{position + 1} · {step.ru[:28]}", f"practice:{item.id}:{position}")]
+                options = [[_button(f"{position + 1} · {display_russian(step.ru)[:28]}", f"practice:{item.id}:{position}")]
                            for position, step in enumerate(item.segments)]
                 await message.reply_text(
                     "<b>Всё сразу не тараторим.</b>\nВыбери реплику. Пройдём её отдельно.",
@@ -376,7 +375,7 @@ class TaikaBot:
             position = f" · {index + 1}/{len(item.segments)}" if item.steps else ""
             await message.reply_text(
                 f"🎙 <b>Твоя очередь{position}</b>\n"
-                f"<b>{escape(step.ru)}</b>\n{escape(reading(step))}\n\n"
+                f"<b>{escape(display_russian(step.ru))}</b>\n{escape(reading(step))}\n\n"
                 "Сначала послушай меня. Потом повтори эту реплику. Не гони, тон важнее скорости.\n\n"
                 "Выйти из репетиции: /cancel",
                 parse_mode=ParseMode.HTML,
@@ -387,9 +386,9 @@ class TaikaBot:
             step = item.segments[index]
             async with progress(message, "Сейчас покажу, как звучит эта реплика…"):
                 audio = await self.services.speak(step.thai)
-                await message.reply_voice(InputFile(audio, filename="taika.mp3"), caption=step.ru)
+                await message.reply_voice(InputFile(audio, filename="taika.mp3"), caption=display_russian(step.ru))
         elif action == "card":
-            await self._send_card(message, item.segments)
+            await self._send_card(message, item.segments, "show" if slot == "show" else "say")
 
 
 def register(application: Application, bot: TaikaBot) -> None:
@@ -402,7 +401,7 @@ def register(application: Application, bot: TaikaBot) -> None:
     application.add_handler(MessageHandler(private, bot.unsupported))
     application.add_handler(CallbackQueryHandler(
         bot.callback, pattern=re.compile(
-            r"^(?:(?:replay|words|card):[0-9a-f]{32}|practice:[0-9a-f]{32}(?::[0-3])?|"
+            r"^(?:(?:replay|words):[0-9a-f]{32}|card:[0-9a-f]{32}(?::(?:say|show))?|practice:[0-9a-f]{32}(?::[0-3])?|"
             r"listen:[0-9a-f]{32}:[0-3]|style:(?:female|male)|plan)\Z"
         )
     ))

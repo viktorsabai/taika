@@ -9,6 +9,7 @@ from .api import Phrase
 
 ARROWS = "→↓↘↑↗"
 TONES = dict(zip(("Mid", "Low", "Falling", "High", "Rising"), ARROWS))
+TONE_NAMES = dict(zip(ARROWS, ("ровный", "низкий", "падающий", "высокий", "восходящий")))
 NO_TONE = "Тон я не расслышала. Ну-ка ещё раз: чуть ближе к микрофону и без спешки."
 THAI_RUN = re.compile(r"[\u0e01-\u0e3a\u0e40-\u0e4e]+")
 SENTENCE_END = re.compile(r"[.!?…]+[»”\")]*\s+| *\n+ *")
@@ -66,22 +67,39 @@ def spaced_thai(text: str) -> str:
     return THAI_RUN.sub(split, text)
 
 
-def display_pronunciation(raw: str) -> str:
-    """Same visual units as iOS Speaker: a syllable and its arrow, spaced from the next."""
-    text = re.sub(r"[-‐‑‒–—−·]+", " ", raw.replace("\ufe0e", "").replace("\ufe0f", ""))
+def display_pronunciation(raw: str, *, thai: str = "") -> str:
+    """Keep the server's word spaces and mark syllables within a word with a middle dot."""
+    text = raw.replace("\ufe0e", "").replace("\ufe0f", "")
     text = re.sub(rf"\s+([{ARROWS}])", r"\1", text)
-    text = re.sub(rf"([{ARROWS}])(?=[а-яё])", r"\1 ", text, flags=re.I)
-    return " ".join(text.split())
+    text = re.sub(r"(?<=\S)[-‐‑‒–—−·]+(?=\S)", "·", text)
+    text = re.sub(rf"([{ARROWS}])(?=[а-яё])", r"\1·", text, flags=re.I)
+    text = " ".join(token for token in text.split() if not re.fullmatch(r"[-‐‑‒–—−·]+", token))
+    # Older authored/cached lines sometimes encode colloquial ยังไง as two words.
+    # Only repair the matching reading when that Thai word is present.
+    if "ยังไง" in thai:
+        text = re.sub(rf"\b(янг[{ARROWS}]?) (нгай[{ARROWS}]?)(?= |$)", r"\1·\2", text, flags=re.I)
+    return text
 
 
 def reading(phrase: Phrase) -> str:
-    return display_pronunciation(phrase.phonetic)
+    return display_pronunciation(phrase.phonetic, thai=phrase.thai)
+
+
+def display_russian(raw: str) -> str:
+    """Tidy surface punctuation, without rewriting the text sent to the translator."""
+    text = " ".join(raw.split())
+    text = re.sub(r"\s+([,.!?…;:])", r"\1", text)
+    # A frequent unpunctuated greeting from ASR; do not infer commas in free text.
+    text = re.sub(r"^(привет) (как дела\b)", r"\1, \2", text, flags=re.I)
+    return re.sub(r'^(["«„“(]*)([а-яё])', lambda m: m[1] + m[2].upper(), text)
 
 
 def phrase_caption(steps: tuple[Phrase, ...], *, pretty: bool = True) -> str:
     blocks = []
     for index, phrase in enumerate(steps, 1):
-        title = f"<b>{index}.</b> {escape(phrase.ru)}" if len(steps) > 1 else escape(phrase.ru)
+        title = escape(display_russian(phrase.ru))
+        if len(steps) > 1:
+            title = f"<b>{index}.</b> {title}"
         pronunciation = reading(phrase)
         thai = spaced_thai(phrase.thai) if pretty else phrase.thai
         blocks.append(f"{title}\n<b>{escape(pronunciation)}</b>\n{escape(thai)}")
@@ -93,7 +111,8 @@ def tone_feedback(data: dict) -> list[str]:
     if not isinstance(syllables, list):
         return [NO_TONE]
     rows = []
-    matches = retries = unheard = 0
+    heard_arrows: set[str] = set()
+    matches = unheard = 0
     for index, syllable in enumerate(syllables, 1):
         if not isinstance(syllable, dict):
             continue
@@ -107,17 +126,14 @@ def tone_feedback(data: dict) -> list[str]:
         got = TONES.get(actual, "") if isinstance(actual, str) else ""
         if not want or not got:
             unheard += 1
-            row = f"○ <b>{label}{want}</b> · не расслышала"
         elif want == got:
             matches += 1
-            row = f"✓ <b>{label}{want}</b> · похоже"
         else:
-            retries += 1
-            row = f"↻ <b>{label}{want}</b> · эталон {want}, услышала {got}"
-        rows.append(row)
-    if not matches and not retries:
+            heard_arrows.update((want, got))
+            rows.append(f"↻ <b>{label}{want}</b> · эталон {want}, услышала {got}")
+    if not matches and not rows:
         return [NO_TONE]
-    summary = f"<b>Ну-ка, сверим тоны</b>\n✓ Похоже: {matches}  ·  ↻ Повтори: {retries}"
+    summary = f"<b>Ну-ка, сверим тоны</b>\n✓ Похоже: {matches}  ·  ↻ Повтори: {len(rows)}"
     if unheard:
         summary += f"  ·  ○ Не слышно: {unheard}"
     messages = [summary]
@@ -126,5 +142,12 @@ def tone_feedback(data: dict) -> list[str]:
             messages.append(row)
         else:
             messages[-1] += f"\n{row}"
-    messages[-1] += "\n\n<i>Не гони. Сначала послушай меня: это подсказка по тонам, не экзамен.</i>"
+    if heard_arrows:
+        legend = " · ".join(f"{arrow} {TONE_NAMES[arrow]}" for arrow in ARROWS if arrow in heard_arrows)
+        messages[-1] += f"\n<i>{legend}</i>"
+    if rows or unheard:
+        tip = "Не гони. Сначала послушай меня: это подсказка по тонам, не экзамен."
+    else:
+        tip = "Все тоны похожи. Вот это уже звучит!"
+    messages[-1] += f"\n\n<i>{tip}</i>"
     return messages

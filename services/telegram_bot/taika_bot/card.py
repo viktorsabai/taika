@@ -2,13 +2,17 @@ import re
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 from unicodedata import category
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, features
 
 from .api import Phrase
 from .config import ASSETS, Config
-from .presentation import ARROWS, reading, spaced_thai
+from .presentation import ARROWS, display_russian, reading, spaced_thai
+
+CardMode = Literal["say", "show"]
+BOT_HANDLE = "@taikarusbot"
 
 THAI_LEADING = "เแโใไ"
 # Dark variants of TaikaDynamicColors in the iOS app.
@@ -17,6 +21,11 @@ SURFACE = "#202025"
 TEXT = "#FFFFFF"
 SECONDARY = "#B3B3B3"
 STROKE = "#343438"
+SHOW_BACKGROUND = "#F0EBF3"
+SHOW_SURFACE = "#FFF9FF"
+SHOW_TEXT = "#21162A"
+SHOW_SECONDARY = "#615368"
+SHOW_STROKE = "#D9CEDF"
 # Theme.Gradients.accentText (the default iOS «Пинки милки» accent).
 PINK_MILK = ((255, 133, 217, 255), (250, 166, 235, 250), (230, 199, 255, 247))
 
@@ -87,11 +96,18 @@ def _clusters(word: str) -> list[str]:
     return clusters
 
 
-def _wrap(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
+def _wrap(
+    draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int, *, thai: bool = False
+) -> list[str]:
+    # Thai dictionary boundaries are line-break opportunities, not printed spaces.
+    chunks = ((part, index == 0)
+              for word in text.split()
+              for index, part in enumerate(spaced_thai(word).split() if thai else (word,)))
     lines: list[str] = []
     line = ""
-    for word in text.split():
-        candidate = f"{line} {word}" if line else word
+    for word, starts_word in chunks:
+        gap = " " if starts_word else ""
+        candidate = f"{line}{gap}{word}" if line else word
         if draw.textlength(candidate, font=font) <= width:
             line = candidate
             continue
@@ -109,40 +125,69 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, wi
 
 
 def render_card(
-    phrase: Phrase | tuple[Phrase, ...], latin_path: str, thai_path: str, reading_path: str = Config.reading_font
+    phrase: Phrase | tuple[Phrase, ...], latin_path: str, thai_path: str, reading_path: str = Config.reading_font,
+    *, mode: CardMode = "say",
 ) -> bytes:
     steps = (phrase,) if isinstance(phrase, Phrase) else phrase
+    show = mode == "show"
     width, margin, x = 940, 28, 82
-    label = _font(latin_path, 26)
+    label, handle = _font(latin_path, 26), _font(latin_path, 30)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    blocks = [[
-        (_wrap(measure, text, font, width - 2 * x), font, leading, fill)
-        for text, font, leading, fill in (
-            (reading(item), _font(reading_path, 51), 68, TEXT),
-            (item.ru, _font(latin_path, 39), 49, TEXT),
-            (spaced_thai(item.thai), _font(thai_path, 37), 57, SECONDARY),
-        )
-    ] for item in steps]
+    blocks = []
+    for item in steps:
+        ru = display_russian(item.ru)
+        if show:
+            thai = " ".join(item.thai.split())
+            thai_font = _font(thai_path, 88)
+            # Keep short phrases on one line if a small reduction is enough.
+            span = measure.textlength(thai, font=thai_font)
+            if span > width - 2 * x:
+                fit = int(88 * (width - 2 * x - 4) / span)
+                if fit >= 76:
+                    thai_font = _font(thai_path, fit)
+            rows = (
+                (thai, thai_font, thai_font.size + 32, SHOW_TEXT, True),
+                (ru, _font(latin_path, 32), 44, SHOW_SECONDARY, False),
+            )
+        else:
+            rows = (
+                (reading(item), _font(reading_path, 51), 68, TEXT, False),
+                (ru, _font(latin_path, 39), 49, TEXT, False),
+                (spaced_thai(item.thai), _font(thai_path, 37), 57, SECONDARY, False),
+            )
+        blocks.append([
+            (_wrap(measure, text, font, width - 2 * x, thai=thai), font, leading, fill)
+            for text, font, leading, fill, thai in rows
+        ])
+    label_height = 44 if not show or len(steps) > 1 else 0
     block_heights = [
-        80 + sum(len(lines) * leading for lines, _, leading, _ in block) for block in blocks
+        36 + label_height + sum(len(lines) * leading for lines, _, leading, _ in block) for block in blocks
     ]
     height = 188 + sum(block_heights)
-    image = Image.new("RGB", (width, height), BACKGROUND)
+    image = Image.new("RGB", (width, height), SHOW_BACKGROUND if show else BACKGROUND)
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((margin, margin, width - margin, height - margin),
-                           radius=60, fill=SURFACE, outline=STROKE, width=2)
+                           radius=60, fill=SHOW_SURFACE if show else SURFACE,
+                           outline=SHOW_STROKE if show else STROKE, width=2)
     wordmark = _wordmark()
+    if show:
+        # The canonical logo's white letters need a dark backing.
+        draw.rounded_rectangle((x - 18, 60, x + wordmark.width + 18, 84 + wordmark.height),
+                               radius=18, fill=SURFACE)
     image.paste(wordmark, (x, 72), wordmark)
-    draw.text((width - x, 94), "СПИКЕР", font=label, fill=SECONDARY, anchor="ra")
+    draw.text((width - x, 94), BOT_HANDLE, font=handle, fill=SHOW_SECONDARY if show else SECONDARY, anchor="ra")
     y = 146
     for index, (block, block_height) in enumerate(zip(blocks, block_heights), 1):
         top = y + 24
-        title = f"РЕПЛИКА {index} ИЗ {len(blocks)}" if len(blocks) > 1 else "КАК СКАЗАТЬ"
-        _draw_accent(image, x, top, title, label)
-        top += 44
+        if not show:
+            title = f"РЕПЛИКА {index} ИЗ {len(blocks)}" if len(blocks) > 1 else "КАК СКАЗАТЬ"
+            _draw_accent(image, x, top, title, label)
+        elif len(blocks) > 1:
+            draw.text((x, top), f"{index} / {len(blocks)}", font=label, fill=SHOW_SECONDARY)
+        top += label_height
         for row, (lines, font, leading, fill) in enumerate(block):
             for line in lines:
-                if row == 0:
+                if row == 0 and not show:
                     offset = float(x)
                     for segment in re.split(rf"([{ARROWS}])", line):
                         if segment and segment in ARROWS:
