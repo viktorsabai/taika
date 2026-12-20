@@ -20,7 +20,7 @@ from taika_bot.bot import BUILDING, LISTENING, START_TITLE, TaikaBot, register
 from taika_bot.card import PINK_MILK, pink_milk_gradient, render_card
 from taika_bot.config import Config
 from taika_bot.presentation import (
-    NO_TONE, display_pronunciation, display_russian, reading, request_steps, spaced_thai, tone_feedback,
+    NO_TONE, display_pronunciation, display_russian, reading, request_steps, spaced_thai, tone_feedback, word_breakdown,
 )
 from taika_bot.store import PRACTICE_TTL, Store, bangkok_day
 
@@ -96,6 +96,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.tts_fails = False
         self.assess_fails = False
         self.has_parts = True
+        self.words_fail_for = None
         self.asr_text = f" {RU} "
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.backend))
         self.telegram = TelegramStub()
@@ -138,6 +139,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 200, content=MP3, headers={"content-type": "audio/mpeg"}
             )
         if path == "/phrase_parts":
+            if json.loads(request.content)["text_ru"] == self.words_fail_for:
+                return httpx.Response(503)
             return httpx.Response(200, json={"parts": [{"p": READING, "m": "приветствие"}]})
         if path == "/v1/audio/transcriptions":
             return httpx.Response(200, json={"text": self.asr_text})
@@ -198,7 +201,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.text(RU)
         self.assertEqual(json.loads(self.requests("/smart_speaker")[0].content), {"text_ru": RU, "politeness": "male"})
         voice = self.calls("sendVoice")[0]
-        self.assertEqual(voice["caption"], f"{RU}\n<b>са↘·ват↘·ди→ кхрап↗</b>\n{spaced_thai('สวัสดีครับ')}")
+        self.assertEqual(voice["caption"], f"{RU}\n\n<b>са↘·ват↘·ди→ кхрап↗</b>\n{spaced_thai('สวัสดีครับ')}")
         self.assertEqual(voice["parse_mode"], "HTML")
         self.assertEqual(voice["reply_markup"]["inline_keyboard"][1][0]["copy_text"]["text"], "สวัสดีครับ")
         self.assertEqual(voice["reply_markup"]["inline_keyboard"][1][0]["text"], "Копировать тайский")
@@ -215,7 +218,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("▶", self.calls("answerCallbackQuery")[-1]["text"])
         self.assertEqual(len(self.calls("sendVoice")), 1)
         await self.click(words)
-        self.assertIn("са↘·ват↘·ди→ · здравствуйте", self.calls("sendMessage")[-1]["text"])
+        breakdown = self.calls("sendMessage")[-1]
+        self.assertEqual(breakdown["text"], "🔎 <b>По словам</b>\n\n<b>са↘·ват↘·ди→</b> — здравствуйте")
+        self.assertEqual(breakdown["parse_mode"], "HTML")
+        self.assertEqual(breakdown["reply_parameters"]["message_id"], 1000)
         await self.click(practice)
         locked = self.calls("sendMessage")[-1]["text"]
         self.assertIn("Проверка тонов", locked)
@@ -242,7 +248,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(translation.content), {"text_ru": RU, "politeness": "female"})
         self.assertEqual(json.loads(self.requests("/tts")[0].content), {"text_th": TH})
         self.assertEqual(self.calls("sendVoice")[0]["caption"],
-                         f"{RU}\n<b>са↘·ват↘·ди→ кха↘</b>\n{spaced_thai(TH)}")
+                         f"{RU}\n\n<b>са↘·ват↘·ди→ кха↘</b>\n{spaced_thai(TH)}")
         self.assertEqual(self.calls("sendMessage")[0]["text"], LISTENING)
         self.assertIn(self.calls("editMessageText")[-1]["text"], BUILDING)
         self.assertEqual(self.calls("deleteMessage")[-1]["message_id"], 1001)
@@ -253,25 +259,27 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         request, = self.requests("/smart_speaker")
         self.assertEqual(json.loads(request.content)["text_ru"], "привет как дела ?")
         self.assertTrue(self.calls("sendVoice")[0]["caption"].startswith("Привет, как дела?\n"))
+        self.assertFalse(self.calls("sendPhoto"))
         await self.click(self.actions()[1], OTHER)
         self.assertIn("<b>Привет, как дела?</b>", self.calls("sendMessage")[-1]["text"])
 
     async def test_pilot_voice_assesses_selected_phrase_and_card_is_separate(self):
         await self.text(RU, OTHER)
-        _, practice, say, show = self.actions()
+        _, practice, card = self.actions()
+        self.assertEqual(self.calls("sendVoice")[0]["reply_markup"]["inline_keyboard"][1][1]["text"], "Карточка")
         await self.text("Где аптека?", OTHER)
-        self.assertEqual(len(self.calls("sendPhoto")), 2)
-        photo = next(data for filename, data, _ in self.telegram.uploads if filename == "taika-say.png")
+        self.assertFalse(self.calls("sendPhoto"))
+        await self.click(card, OTHER)
+        self.assertEqual(len(self.calls("sendPhoto")), 1)
+        self.assertEqual(self.calls("sendPhoto")[0]["reply_parameters"]["message_id"], 1000)
+        photo = next(data for filename, data, _ in self.telegram.uploads if filename == "taika-show.png")
         with Image.open(BytesIO(photo)) as image:
             image.verify()
-        await self.click(say, OTHER)
-        await self.click(show, OTHER)
-        last_photos = [(name, data) for name, data, _ in self.telegram.uploads if name.endswith(".png")][-2:]
-        self.assertEqual([name for name, _ in last_photos], ["taika-say.png", "taika-show.png"])
-        self.assertEqual(last_photos[0][1], photo)
-        self.assertNotEqual(last_photos[1][1], photo)
-        await self.click(say.removesuffix(":say"), OTHER)  # legacy card button
-        self.assertEqual(len(self.calls("sendPhoto")), 5)
+        await self.click(card.removesuffix(":show") + ":say", OTHER)  # previous "Сказать" button
+        await self.click(card.removesuffix(":show"), OTHER)  # older "Карточка" button
+        self.assertEqual(len(self.calls("sendPhoto")), 3)
+        self.assertEqual([name for name, _, _ in self.telegram.uploads if name.endswith(".png")],
+                         ["taika-show.png", "taika-say.png", "taika-say.png"])
         self.assertEqual(len(self.backend_calls), 4)  # only translation and voice, no API calls for cards
         await self.click(practice, OTHER)
         self.assertIn("са↘·ват↘·ди→ кха↘", self.calls("sendMessage")[-1]["text"])
@@ -330,6 +338,21 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(request.content), {"text_ru": RU, "text_th": TH, "phonetic": READING})
         self.assertEqual(len(self.requests("/tts")), 1)
 
+    async def test_multiple_replicas_share_one_quoted_breakdown_even_if_one_lookup_fails(self):
+        self.words_fail_for = INTRO
+        await self.text(f"{RU}. {INTRO}")
+        before = len(self.calls("sendMessage"))
+        await self.click(self.actions()[0])
+        status, breakdown = self.calls("sendMessage")[before:]
+        self.assertIn("разберу", status["text"])
+        self.assertEqual(breakdown["reply_parameters"]["message_id"], 1000)
+        self.assertIn(f"<b>1. {RU}.</b>", breakdown["text"])
+        self.assertIn(f"<b>2. {INTRO}</b>\nНе получилось разобрать.", breakdown["text"])
+        self.words_fail_for = None
+        await self.click(self.actions()[0])
+        self.assertNotIn("Не получилось", self.calls("sendMessage")[-1]["text"])
+        self.assertEqual(len(self.requests("/phrase_parts")), 2)
+
     async def test_invalid_inputs_and_failed_tts_do_not_spend_quota(self):
         await self.voice(duration=31)
         await self.text("а" * 121)
@@ -374,7 +397,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.text(RU)
         await self.text(RU)
         self.assertEqual(len(self.calls("sendVoice")), 3)
-        self.assertEqual(len(self.calls("sendPhoto")), 2)
+        self.assertFalse(self.calls("sendPhoto"))
         self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 1)
         await self.click(self.actions()[1])
         await self.voice()
@@ -506,6 +529,17 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(gradient.getpixel((0, 0)), PINK_MILK[0])
         self.assertEqual(gradient.getpixel((2, 2)), PINK_MILK[1])
         self.assertEqual(gradient.getpixel((4, 4)), PINK_MILK[2])
+
+    def test_long_breakdown_paginates_without_splitting_or_injecting_markup(self):
+        phrase = Phrase("можно <чай> ?", TH, READING)
+        parts = (Part("са↓-ват↓", "<&>" * 110),) * 10
+        pages = word_breakdown([(phrase, parts), (phrase, ())])
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(page.encode("utf-16-le")) // 2 <= 4000 for page in pages))
+        self.assertTrue(all(page.count("<b>") == page.count("</b>") for page in pages))
+        self.assertEqual(sum(page.count("<b>са↓·ват↓</b>") for page in pages), 10)
+        self.assertIn("Можно &lt;чай&gt;?", pages[0])
+        self.assertIn("&lt;&amp;&gt;", pages[0])
 
     def test_split_leaves_decimals_and_addresses_intact(self):
         self.assertEqual(request_steps("Это ул. Сукхумвит, д. 2. Стоит 2.50 бат."),

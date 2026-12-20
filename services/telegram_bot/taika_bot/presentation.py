@@ -5,7 +5,7 @@ from functools import lru_cache
 from html import escape
 from threading import Lock
 
-from .api import Phrase
+from .api import Part, Phrase
 
 ARROWS = "→↓↘↑↗"
 TONES = dict(zip(("Mid", "Low", "Falling", "High", "Rising"), ARROWS))
@@ -102,8 +102,38 @@ def phrase_caption(steps: tuple[Phrase, ...], *, pretty: bool = True) -> str:
             title = f"<b>{index}.</b> {title}"
         pronunciation = reading(phrase)
         thai = spaced_thai(phrase.thai) if pretty else phrase.thai
-        blocks.append(f"{title}\n<b>{escape(pronunciation)}</b>\n{escape(thai)}")
+        gap = "\n\n" if pretty else "\n"
+        blocks.append(f"{title}{gap}<b>{escape(pronunciation)}</b>\n{escape(thai)}")
     return "\n\n".join(blocks)
+
+
+def word_breakdown(sections: list[tuple[Phrase, tuple[Part, ...] | None]]) -> list[str]:
+    header = "🔎 <b>По словам</b>"
+    messages = [header]
+
+    def compact(text: str, limit: int) -> str:
+        text = " ".join(text.split())
+        return escape(text[:limit - 1] + "…" if len(text) > limit else text)
+
+    for index, (phrase, parts) in enumerate(sections, 1):
+        title = f"<b>{index}. {escape(display_russian(phrase.ru))}</b>\n" if len(sections) > 1 else ""
+        if parts:
+            rows = [
+                f"<b>{compact(display_pronunciation(part.reading, thai=phrase.thai), 140)}</b>"
+                f" — {compact(part.meaning, 350)}"
+                for part in parts
+            ]
+        elif parts is None:
+            rows = ["Не получилось разобрать. Попробуй ещё раз."]
+        else:
+            rows = ["Для этой реплики пока нет разбора."]
+        for row_index, row in enumerate(rows):
+            addition = f"\n\n{title}{row}" if row_index == 0 else f"\n{row}"
+            if len((messages[-1] + addition).encode("utf-16-le")) // 2 > 4000:
+                messages.append(f"{header}\n\n{title}{row}")
+            else:
+                messages[-1] += addition
+    return messages
 
 
 def tone_feedback(data: dict) -> list[str]:

@@ -1,20 +1,22 @@
 import asyncio
 import logging
 import re
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import timedelta
 from html import escape, unescape
 from uuid import uuid4
 
-from telegram import BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, Update
+from telegram import (
+    BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, ReplyParameters, Update,
+)
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from .api import Phrase, ServiceError, Services
+from .api import Part, Phrase, ServiceError, Services
 from .card import CardMode, render_card
 from .config import Config
-from .presentation import display_pronunciation, display_russian, phrase_caption, reading, request_steps, tone_feedback
+from .presentation import display_russian, phrase_caption, reading, request_steps, tone_feedback, word_breakdown
 from .store import SavedPhrase, Store, bangkok_day
 
 LOG = logging.getLogger(__name__)
@@ -52,10 +54,13 @@ def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineK
          _button("Сказать самому" if full_access else "🔒 Сказать самому", f"practice:{phrase_id}",
                  style="primary" if full_access else None)],
     ]
+    secondary = []
     if len(phrase.thai.encode("utf-16-le")) // 2 <= 256:
-        rows.append([InlineKeyboardButton("Копировать тайский", copy_text=CopyTextButton(phrase.thai))])
+        secondary.append(InlineKeyboardButton("Копировать тайский", copy_text=CopyTextButton(phrase.thai)))
     if full_access:
-        rows.append([_button("Сказать", f"card:{phrase_id}:say"), _button("Показать", f"card:{phrase_id}:show")])
+        secondary.append(_button("Карточка", f"card:{phrase_id}:show"))
+    if secondary:
+        rows.append(secondary)
     return InlineKeyboardMarkup(rows)
 
 
@@ -209,15 +214,13 @@ class TaikaBot:
                     return
                 with suppress(TelegramError):
                     await status.edit_text(cue)
-                phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+                await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         else:
             ru = await self._validate_ru(message, message.text)
             if ru is None:
                 return
             async with progress(message, cue):
-                phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
-        if full_access and phrase is not None:
-            await self._send_card(message, phrase.segments)
+                await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
 
     @staticmethod
     async def _validate_ru(message: Message, text: str) -> str | None:
@@ -232,7 +235,7 @@ class TaikaBot:
 
     async def _send_phrase(
         self, message: Message, user_id: int, ru: str, politeness: str, quota_day: str | None
-    ) -> SavedPhrase | None:
+    ) -> None:
         steps = tuple(await asyncio.gather(*(self.services.translate(step, politeness) for step in request_steps(ru))))
         phrase = steps[0] if len(steps) == 1 else Phrase(
             " ".join(step.ru for step in steps),
@@ -248,7 +251,7 @@ class TaikaBot:
             caption = phrase_caption(steps, pretty=False)
         if caption_size(caption) > 1024 or len(phrase.thai) > 400:
             await message.reply_text("Перевод получился слишком длинным. Раздели фразу на две.")
-            return None
+            return
         audio = await self.services.speak(phrase.thai)
         phrase_id = uuid4().hex
         await message.reply_voice(
@@ -258,7 +261,6 @@ class TaikaBot:
         )
         item = SavedPhrase(phrase_id, phrase, steps if len(steps) > 1 else ())
         self.store.delivered(user_id, message.message_id, item, quota_day)
-        return item
 
     async def _practice(self, message: Message, user_id: int, target: str) -> None:
         if not self._has_full_access(user_id):
@@ -291,12 +293,15 @@ class TaikaBot:
             )
         self.store.clear_practice(user_id, message.message_id)
 
-    async def _send_card(self, message: Message, steps: tuple[Phrase, ...], mode: CardMode = "say") -> None:
+    async def _send_card(self, message: Message, steps: tuple[Phrase, ...], mode: CardMode) -> None:
         try:
             image = await asyncio.to_thread(
                 render_card, steps, self.config.latin_font, self.config.thai_font, self.config.reading_font, mode=mode,
             )
-            await message.reply_photo(InputFile(image, filename=f"taika-{mode}.png"))
+            await message.reply_photo(
+                InputFile(image, filename=f"taika-{mode}.png"),
+                reply_parameters=ReplyParameters(message.message_id, allow_sending_without_reply=True),
+            )
         except (OSError, ValueError, TelegramError) as exc:
             LOG.warning("Card failed (%s)", type(exc).__name__)
             await message.reply_text("Не получилось отправить карточку. Попробуй ещё раз под фразой.")
@@ -349,18 +354,27 @@ class TaikaBot:
             await self._locked_feature(message, "card" if action == "card" else "practice")
             return
         if action == "words":
-            for position, step in enumerate(item.segments):
-                parts = step.parts
-                if not parts:
-                    async with progress(message, "Сейчас разберу по кусочкам. Тут всё не так страшно."):
-                        parts = await self.services.words(step)
-                    if parts:
-                        self.store.set_parts(item, position, parts)
-                lines = "\n".join(
-                    f"{display_pronunciation(part.reading, thai=step.thai)} · {part.meaning}" for part in parts
+            sections: list[tuple[Phrase, tuple[Part, ...] | None]] = []
+            # A failed lookup for one replica should not hide the rest of the breakdown.
+            status = (progress(message, "Сейчас разберу по кусочкам. Тут всё не так страшно.")
+                      if any(not step.parts for step in item.segments) else nullcontext())
+            async with status:
+                for position, step in enumerate(item.segments):
+                    parts = step.parts
+                    if not parts:
+                        try:
+                            parts = await self.services.words(step)
+                        except ServiceError:
+                            sections.append((step, None))
+                            continue
+                        if parts:
+                            self.store.set_parts(item, position, parts)
+                    sections.append((step, parts))
+            for text in word_breakdown(sections):
+                await message.reply_text(
+                    text, parse_mode=ParseMode.HTML,
+                    reply_parameters=ReplyParameters(message.message_id, allow_sending_without_reply=True),
                 )
-                title = f"{position + 1}. {display_russian(step.ru)}\n\n" if item.steps else ""
-                await message.reply_text(title + (lines[:2000] if lines else "Для этой реплики пока нет разбора."))
         elif action == "practice":
             if item.steps and not separator:
                 options = [[_button(f"{position + 1} · {display_russian(step.ru)[:28]}", f"practice:{item.id}:{position}")]

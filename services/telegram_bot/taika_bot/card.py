@@ -21,11 +21,9 @@ SURFACE = "#202025"
 TEXT = "#FFFFFF"
 SECONDARY = "#B3B3B3"
 STROKE = "#343438"
-SHOW_BACKGROUND = "#F0EBF3"
 SHOW_SURFACE = "#FFF9FF"
 SHOW_TEXT = "#21162A"
 SHOW_SECONDARY = "#615368"
-SHOW_STROKE = "#D9CEDF"
 # Theme.Gradients.accentText (the default iOS «Пинки милки» accent).
 PINK_MILK = ((255, 133, 217, 255), (250, 166, 235, 250), (230, 199, 255, 247))
 
@@ -53,11 +51,11 @@ def check_fonts(latin: str, thai: str, reading_path: str = Config.reading_font) 
         raise ValueError("Install the card fonts or configure TAIKA_LATIN_FONT, TAIKA_READING_FONT and TAIKA_THAI_FONT") from exc
 
 
-@lru_cache(maxsize=1)
-def _wordmark() -> Image.Image:
+@lru_cache(maxsize=2)
+def _wordmark(width: int = 224) -> Image.Image:
     with Image.open(ASSETS / "TaikaWordmark@3x.png") as original:
         image = original.convert("RGBA")
-        return image.resize((224, round(224 * image.height / image.width)), Image.Resampling.LANCZOS)
+        return image.resize((width, round(width * image.height / image.width)), Image.Resampling.LANCZOS)
 
 
 @lru_cache(maxsize=64)
@@ -138,16 +136,16 @@ def render_card(
         ru = display_russian(item.ru)
         if show:
             thai = " ".join(item.thai.split())
-            thai_font = _font(thai_path, 88)
+            thai_font = _font(thai_path, 96)
             # Keep short phrases on one line if a small reduction is enough.
             span = measure.textlength(thai, font=thai_font)
             if span > width - 2 * x:
-                fit = int(88 * (width - 2 * x - 4) / span)
+                fit = int(thai_font.size * (width - 2 * x - 4) / span)
                 if fit >= 76:
                     thai_font = _font(thai_path, fit)
             rows = (
-                (thai, thai_font, thai_font.size + 32, SHOW_TEXT, True),
-                (ru, _font(latin_path, 32), 44, SHOW_SECONDARY, False),
+                (thai, thai_font, thai_font.size + 40, SHOW_TEXT, True),
+                (ru, _font(latin_path, 36), 50, SHOW_SECONDARY, False),
             )
         else:
             rows = (
@@ -163,20 +161,23 @@ def render_card(
     block_heights = [
         36 + label_height + sum(len(lines) * leading for lines, _, leading, _ in block) for block in blocks
     ]
-    height = 188 + sum(block_heights)
-    image = Image.new("RGB", (width, height), SHOW_BACKGROUND if show else BACKGROUND)
+    height = (164 if show else 188) + sum(block_heights)
+    image = Image.new("RGB", (width, height), SHOW_SURFACE if show else BACKGROUND)
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((margin, margin, width - margin, height - margin),
-                           radius=60, fill=SHOW_SURFACE if show else SURFACE,
-                           outline=SHOW_STROKE if show else STROKE, width=2)
-    wordmark = _wordmark()
+    wordmark = _wordmark(154 if show else 224)
     if show:
-        # The canonical logo's white letters need a dark backing.
-        draw.rounded_rectangle((x - 18, 60, x + wordmark.width + 18, 84 + wordmark.height),
-                               radius=18, fill=SURFACE)
-    image.paste(wordmark, (x, 72), wordmark)
-    draw.text((width - x, 94), BOT_HANDLE, font=handle, fill=SHOW_SECONDARY if show else SECONDARY, anchor="ra")
-    y = 146
+        # Branding belongs in the footer; the Thai reader sees the phrase first.
+        footer = height - 90
+        draw.rounded_rectangle((x, footer - 9, x + wordmark.width + 34, footer + wordmark.height + 9),
+                               radius=15, fill=SURFACE)
+        image.paste(wordmark, (x + 17, footer), wordmark)
+        draw.text((width - x, footer + 12), BOT_HANDLE, font=handle, fill=SHOW_SECONDARY, anchor="ra")
+    else:
+        draw.rounded_rectangle((margin, margin, width - margin, height - margin),
+                               radius=60, fill=SURFACE, outline=STROKE, width=2)
+        image.paste(wordmark, (x, 72), wordmark)
+        draw.text((width - x, 94), BOT_HANDLE, font=handle, fill=SECONDARY, anchor="ra")
+    y = 28 if show else 146
     for index, (block, block_height) in enumerate(zip(blocks, block_heights), 1):
         top = y + 24
         if not show:
