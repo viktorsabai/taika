@@ -78,8 +78,9 @@ uvicorn api:app --host 0.0.0.0 --port 8000
    (или положись на `railway.json` в корне — там `"builder": "DOCKERFILE"`).
 5. **Variables:**
    - `OPENAI_API_KEY` — ключ OpenAI (для новых фраз)
-   - `TAIKA_SMART_MODEL` — `gpt-4o-mini` (нарезка урока / фонетика)
-   - `TAIKA_TRANSLATE_MODEL` — `gpt-4o` (живой перевод фразы; опционально)
+   - `TAIKA_SMART_MODEL` — `gpt-6-luna` по умолчанию (разбор / фонетика)
+   - `TAIKA_TRANSLATE_MODEL` — `gpt-6-luna` по умолчанию (живой перевод)
+   - `OPENAI_TTS_MODEL` — `gpt-realtime-2.1-mini` по умолчанию (озвучка через Realtime WebSocket)
    - `GIFT_DEMO` — `1` чтобы выдавать demo-коды без StoreKit (только TF/local). На DEBUG iOS demo-redeem включает локальный Pro override.
    - `REVENUECAT_SECRET_API_KEY` — секретный ключ RC для grant при redeem подарка (обязателен для прод-активации)
    - `TAIKA_RC_ENTITLEMENT` — `pro` (по умолчанию)
@@ -174,10 +175,11 @@ static var toneAssessmentBaseURL: String? = {
 # 1. Сервер жив?
 curl -s https://taika-production.up.railway.app/health
 
-# Ожидается: {"status":"ok","steps_json":true,"openai_configured":true,"model":"gpt-4o-mini"}
+# Проверить status=ok, steps_json=true, openai_configured=true и фактические model,
+# translate_model, tts_model.
 # Если {"message":"Application not found"} — проект на Railway удалён или спит; нужен передеплой.
 
-# 2. Перевод фразы из steps.json (без OpenAI)
+# 2. Перевод короткой знакомой фразы
 curl -s -X POST https://taika-production.up.railway.app/smart_speaker \
   -H "Content-Type: application/json" \
   -d '{"text_ru":"Привет","politeness":"female"}'
@@ -193,7 +195,32 @@ curl -s -X POST https://taika-production.up.railway.app/smart_speaker \
 | Variable | Значение |
 |----------|----------|
 | `OPENAI_API_KEY` | ключ OpenAI |
-| `TAIKA_SMART_MODEL` | `gpt-4o-mini` (опционально) |
+| `TAIKA_SMART_MODEL` | `gpt-6-luna` (опционально) |
+| `TAIKA_TRANSLATE_MODEL` | `gpt-6-luna` (опционально) |
+| `OPENAI_TTS_MODEL` | `gpt-realtime-2.1-mini` (опционально) |
 | `TAIKA_STEPS_JSON` | `/app/steps.json` (уже в Dockerfile) |
 
 После добавления переменных — **Redeploy** сервиса. Docker слушает `$PORT` (Railway подставляет автоматически).
+
+### Проверка перед переключением моделей
+
+OpenAI [отключает прежние модели](https://developers.openai.com/api/docs/deprecations):
+`tts-1` 6 января 2027, `gpt-4o` и `gpt-4o-mini` 14 января 2027.
+Если в Railway явно заданы старые `TAIKA_SMART_MODEL`, `TAIKA_TRANSLATE_MODEL` или
+`OPENAI_TTS_MODEL`, новые значения по умолчанию их не перекрывают.
+
+Сначала проверь отдельный экземпляр API с ключом, которому доступны новые модели:
+
+1. `/health` показывает настроенные модели, но не делает запрос в OpenAI.
+2. Проверь `/smart_speaker` на новой фразе, которой ещё нет в кэше, и на
+   фразах с числами и обоими вариантами вежливости. Проверь чтение и «По словам».
+3. Проверь `/tts` при `X-TTS-Cache: miss`: прослушай короткую реплику,
+   название места и длинную фразу с паузой. Запрос и ответ те же (`text_th`
+   и `audio/mpeg`), но голос `nova` в Realtime заменяется на `marin`.
+   Если модель вернула незавершённое аудио или текст её транскрипта
+   отличается от запрошенного, API вернёт 503 и ничего не закэширует.
+4. Повтори проверку на существующем клиенте iOS и в тестовом Telegram-боте.
+   Клиенты можно обновлять независимо, поскольку формат API не меняется.
+
+До отключения моделей можно временно вернуть старые значения через переменные
+Railway. После отключения такой откат не восстановит генерацию.
