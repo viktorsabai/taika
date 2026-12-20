@@ -10,6 +10,7 @@ class Config:
     api_base: str = "https://taika-production.up.railway.app"
     db_path: Path = Path("data/taika.db")
     daily_limit: int = 5
+    owner_user_id: int | None = None
     pilot_user_ids: frozenset[int] = frozenset()
     asr_model: str = "gpt-4o-mini-transcribe"
     latin_font: str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -37,6 +38,13 @@ class Config:
             raise ValueError(
                 "TAIKA_DAILY_LIMIT and all TAIKA_PILOT_USER_IDS must be positive integers"
             ) from None
+        raw_owner = os.getenv("TAIKA_OWNER_USER_ID", "").strip()
+        try:
+            owner_id = int(raw_owner) if raw_owner else None
+            if owner_id is not None and owner_id < 1:
+                raise ValueError
+        except ValueError:
+            raise ValueError("TAIKA_OWNER_USER_ID must be a positive Telegram user ID") from None
 
         return cls(
             bot_token=token,
@@ -44,6 +52,7 @@ class Config:
             api_base=os.getenv("TAIKA_API_BASE_URL", cls.api_base).rstrip("/"),
             db_path=Path(os.getenv("TAIKA_DB_PATH", str(cls.db_path))),
             daily_limit=limit,
+            owner_user_id=owner_id,
             pilot_user_ids=pilot_ids,
             asr_model=os.getenv("TAIKA_ASR_MODEL", cls.asr_model),
             latin_font=os.getenv("TAIKA_LATIN_FONT", cls.latin_font),

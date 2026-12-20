@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import re
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
+from html import escape
 from uuid import uuid4
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, Update
-from telegram.constants import ChatType
+from telegram import BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, Update
+from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -27,10 +29,14 @@ TONE_TIPS = {
     "Rising": "Начни ниже и подними голос к концу слога.",
 }
 NO_TONE = "Не удалось расслышать тон. Запиши фразу ещё раз в тихом месте, не торопясь."
+START_TITLE = "Привет! Я Тайка 🇹🇭"
 START = (
-    "Напиши или скажи голосовым по-русски, что хочешь сказать. "
-    "Taika покажет фразу по-тайски, чтение со стрелками тона и озвучит её."
+    f"<b>{START_TITLE}</b>\n"
+    "Напиши или запиши голосом то, что хочешь сказать по-русски. "
+    "Я покажу, как это звучит по-тайски и как прочитать фразу русскими буквами.\n\n"
+    "<i>Например: «Сколько стоит доехать до аэропорта?»</i>"
 )
+BUILDING = "⏳ Собираю фразу по-тайски…"
 SERVICE_MESSAGES = {
     "translate": "Не получилось перевести. Попробуй ещё раз или напиши короче.",
     "transcribe": "Не получилось распознать голосовое. Попробуй ещё раз или напиши фразу.",
@@ -40,18 +46,34 @@ SERVICE_MESSAGES = {
 }
 
 
-def _button(text: str, action: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text, callback_data=action)
+def _button(text: str, action: str, *, style: str | None = None) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=action, style=style)
 
 
-def phrase_buttons(phrase_id: str, pilot: bool) -> InlineKeyboardMarkup:
+def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineKeyboardMarkup:
     rows = [
-        [_button("Послушать ещё раз", f"replay:{phrase_id}")],
-        [_button("По словам", f"words:{phrase_id}"), _button("Сказать самому", f"practice:{phrase_id}")],
+        [_button("По словам", f"words:{phrase_id}"),
+         _button("Сказать самому" if full_access else "🔒 Сказать самому", f"practice:{phrase_id}",
+                 style="primary" if full_access else None)],
     ]
-    if pilot:
-        rows.append([_button("Карточка", f"card:{phrase_id}")])
+    secondary = []
+    if len(phrase.thai.encode("utf-16-le")) // 2 <= 256:
+        secondary.append(InlineKeyboardButton("Скопировать тайский", copy_text=CopyTextButton(phrase.thai)))
+    if full_access:
+        secondary.append(_button("Карточка", f"card:{phrase_id}"))
+    if secondary:
+        rows.append(secondary)
     return InlineKeyboardMarkup(rows)
+
+
+@asynccontextmanager
+async def progress(message: Message, text: str):
+    status = await message.reply_text(text, disable_notification=True)
+    try:
+        yield status
+    finally:
+        with suppress(TelegramError):
+            await status.delete()
 
 
 def assessment_text(data: dict) -> str:
@@ -102,39 +124,61 @@ class TaikaBot:
     def _lock(self, user_id: int) -> asyncio.Lock:
         return self.locks[user_id % len(self.locks)]
 
-    def _pilot(self, user_id: int) -> bool:
-        return user_id in self.config.pilot_user_ids
+    def _has_full_access(self, user_id: int) -> bool:
+        return user_id == self.config.owner_user_id or user_id in self.config.pilot_user_ids
 
     def _settings(self, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         female = self.store.politeness(user_id) == "female"
         gender = "женщина" if female else "мужчина"
-        switch = _button("Говорю как мужчина", "style:male") if female else _button("Говорю как женщина", "style:female")
-        return f"Я говорю как: {gender}.", InlineKeyboardMarkup([[switch], [_button("Тариф", "plan")]])
+        ending = "ค่ะ / คะ" if female else "ครับ"
+        switch = (
+            _button("Переключить на мужской вариант", "style:male", style="primary") if female else
+            _button("Переключить на женский вариант", "style:female", style="primary")
+        )
+        return (f"<b>✓ Я говорю как: {gender}</b>\nВежливое окончание: {ending}",
+                InlineKeyboardMarkup([[switch], [_button("Мой доступ", "plan")]]))
 
     async def start(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
             self.store.clear_practice(user_id)
             label, markup = self._settings(user_id)
-            await message.reply_text(f"{START}\n\n{label}", reply_markup=markup)
+            await message.reply_text(f"{START}\n\n{label}", parse_mode=ParseMode.HTML, reply_markup=markup)
 
     async def settings(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
             label, markup = self._settings(user_id)
-            await message.reply_text(label, reply_markup=markup)
+            await message.reply_text(label, parse_mode=ParseMode.HTML, reply_markup=markup)
 
-    async def _show_plan(self, message: Message, user_id: int, *, prefix: str = "") -> None:
-        if self._pilot(user_id):
-            await message.reply_text("Пилотный доступ активен: фразы без дневного лимита, разбор произношения и карточки.")
+    async def _show_plan(self, message: Message, user_id: int) -> None:
+        if self._has_full_access(user_id):
+            title = "Доступ владельца" if user_id == self.config.owner_user_id else "Пилотный доступ"
+            await message.reply_text(
+                f"<b>✓ {title}</b>\nФразы без дневного лимита, проверка тонов и карточки. Оплата не нужна.",
+                parse_mode=ParseMode.HTML,
+            )
             return
-        remaining = max(self.config.daily_limit - self.store.used(user_id, bangkok_day()), 0)
+        used = self.store.used(user_id, bangkok_day())
+        remaining = max(self.config.daily_limit - used, 0)
         await message.reply_text(
-            f"{prefix}Бесплатно: {self.config.daily_limit} фраз в день, озвучка и разбор по словам. "
-            f"Сегодня осталось: {remaining}. Лимит обновляется в полночь по Бангкоку.\n\n"
-            "В платном тарифе: фразы без дневного лимита, проверка произношения и карточки для пересылки. "
+            f"<b>Твой доступ · бесплатно</b>\n"
+            f"Сегодня выдано: <b>{used} из {self.config.daily_limit}</b>. Осталось: {remaining}.\n"
+            "Считаются только новые фразы с озвучкой. Кнопки под фразой лимит не тратят. "
+            "Он обновляется в полночь по Бангкоку.\n\n"
+            "<b>Расширенный доступ</b>\nФразы без лимита, проверка тонов и карточки для пересылки. "
             "Оплата пока не подключена.\n\n"
-            f"Твой Telegram ID для доступа к пилоту: {user_id}."
+            f"Telegram ID для пилота: <code>{user_id}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def _locked_feature(self, message: Message, action: str) -> None:
+        title = "Проверка тонов" if action == "practice" else "Карточки для пересылки"
+        await message.reply_text(
+            f"🔒 <b>{title}</b>\nДоступно участникам пилота. "
+            "Это нажатие не тратит фразу из дневного лимита.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[_button("Что входит в мой доступ", "plan")]]),
         )
 
     async def plan(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -188,46 +232,67 @@ class TaikaBot:
 
     async def _translate(self, message: Message, user_id: int) -> None:
         day = bangkok_day()
-        pilot = self._pilot(user_id)
-        if not pilot and self.store.used(user_id, day) >= self.config.daily_limit:
-            await self._show_plan(message, user_id, prefix="Лимит на сегодня закончился.\n\n")
+        full_access = self._has_full_access(user_id)
+        if not full_access and self.store.used(user_id, day) >= self.config.daily_limit:
+            await message.reply_text(
+                "<b>Лимит на сегодня закончился</b>\nНовые фразы снова доступны в полночь по Бангкоку. "
+                "Озвучки и разбор уже выданных фраз остаются доступны.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[_button("Мой доступ", "plan")]]),
+            )
             return
+        politeness = self.store.politeness(user_id)
         if message.voice:
-            voice = await self._download_voice(message)
-            if voice is None:
-                return
-            text = await self.services.transcribe(voice)
+            async with progress(message, "🎙 Слушаю голосовое…") as status:
+                voice = await self._download_voice(message)
+                if voice is None:
+                    return
+                ru = await self._validate_ru(message, await self.services.transcribe(voice))
+                if ru is None:
+                    return
+                with suppress(TelegramError):
+                    await status.edit_text(BUILDING)
+                phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         else:
-            text = message.text
+            ru = await self._validate_ru(message, message.text)
+            if ru is None:
+                return
+            async with progress(message, BUILDING):
+                phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+        if full_access and phrase is not None:
+            await self._send_card(message, phrase)
 
+    @staticmethod
+    async def _validate_ru(message: Message, text: str) -> str | None:
         ru = " ".join(text.split())
         if not any(ch.isalnum() for ch in ru):
             await message.reply_text("Не разобрал фразу. Напиши или скажи короткую фразу по-русски.")
-            return
+            return None
         if len(ru) > RUSSIAN_LIMIT:
             await message.reply_text("Фраза длиннее 120 символов. Сократи её или раздели на две.")
-            return
+            return None
+        return ru
 
-        phrase = await self.services.translate(ru, self.store.politeness(user_id))
+    async def _send_phrase(
+        self, message: Message, user_id: int, ru: str, politeness: str, quota_day: str | None
+    ) -> Phrase | None:
+        phrase = await self.services.translate(ru, politeness)
         if len(phrase.caption.encode("utf-16-le")) // 2 > 1024:
             await message.reply_text("Перевод получился слишком длинным. Раздели фразу на две.")
-            return
+            return None
         audio = await self.services.speak(phrase.thai)
         phrase_id = uuid4().hex
-        sent = await message.reply_voice(
+        await message.reply_voice(
             InputFile(audio, filename="taika.mp3"),
-            caption=phrase.caption, reply_markup=phrase_buttons(phrase_id, pilot),
+            caption=f"<b>{escape(phrase.ru)}</b>\n\n{escape(phrase.thai)}\n<i>{escape(phrase.phonetic)}</i>",
+            parse_mode=ParseMode.HTML, reply_markup=phrase_buttons(phrase_id, phrase, quota_day is None),
         )
-        self.store.delivered(
-            user_id, message.message_id, SavedPhrase(phrase_id, phrase, sent.voice.file_id),
-            None if pilot else day,
-        )
-        if pilot:
-            await self._send_card(message, phrase)
+        self.store.delivered(user_id, message.message_id, SavedPhrase(phrase_id, phrase), quota_day)
+        return phrase
 
     async def _practice(self, message: Message, user_id: int, phrase_id: str) -> None:
-        if not self._pilot(user_id):
-            await self._show_plan(message, user_id)
+        if not self._has_full_access(user_id):
+            await self._locked_feature(message, "practice")
             self.store.clear_practice(user_id, message.message_id)
             return
         item = self.store.practice_phrase(user_id, phrase_id)
@@ -235,10 +300,11 @@ class TaikaBot:
             await message.reply_text("Время для проверки вышло. Нажми «Сказать самому» под фразой ещё раз.")
             self.store.clear_practice(user_id, message.message_id)
             return
-        voice = await self._download_voice(message)
-        if voice is None:
-            return
-        result = await self.services.assess(item.phrase, voice)
+        async with progress(message, "🎙 Слушаю и проверяю тоны…"):
+            voice = await self._download_voice(message)
+            if voice is None:
+                return
+            result = await self.services.assess(item.phrase, voice)
         await message.reply_text(assessment_text(result))
         self.store.clear_practice(user_id, message.message_id)
 
@@ -256,9 +322,17 @@ class TaikaBot:
         if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
             await query.answer()
             return
-        await query.answer()
         user_id = query.from_user.id
         action, _, value = query.data.partition(":")
+        if action == "replay":
+            # Old replies still have this button. Telegram playback is managed by the client.
+            await query.answer("Чтобы послушать ещё раз, нажми ▶ на этом голосовом.")
+            return
+        if action == "style":
+            variant = "Женский" if value == "female" else "Мужской"
+            await query.answer(f"{variant} вариант выбран")
+        else:
+            await query.answer()
         async with self._lock(user_id):
             try:
                 await self._callback(message, user_id, action, value)
@@ -269,10 +343,13 @@ class TaikaBot:
         if action == "style":
             self.store.set_politeness(user_id, value)
             label, markup = self._settings(user_id)
-            from_start = (message.text or "").startswith(START)
+            from_start = (message.text or "").startswith((START_TITLE, "Напиши или скажи голосовым по-русски"))
             text = f"{START}\n\n{label}" if from_start else label
-            if message.text != text:
-                await message.edit_text(text, reply_markup=markup)
+            try:
+                await message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
             return
         if action == "plan":
             await self._show_plan(message, user_id)
@@ -281,17 +358,10 @@ class TaikaBot:
         if item is None:
             await message.reply_text("Эта фраза больше не доступна. Пришли её заново.")
             return
-        if action in ("practice", "card") and not self._pilot(user_id):
-            await self._show_plan(message, user_id)
+        if action in ("practice", "card") and not self._has_full_access(user_id):
+            await self._locked_feature(message, action)
             return
-        if action == "replay":
-            try:
-                await message.reply_voice(item.voice_id)
-            except BadRequest:
-                audio = await self.services.speak(item.phrase.thai)
-                sent = await message.reply_voice(InputFile(audio, filename="taika.mp3"))
-                self.store.set_voice(item.id, sent.voice.file_id)
-        elif action == "words":
+        if action == "words":
             parts = item.phrase.parts
             if not parts:
                 parts = await self.services.words(item.phrase)
@@ -301,8 +371,10 @@ class TaikaBot:
             await message.reply_text(lines[:2000] if lines else "Для этой фразы пока нет разбора по словам.")
         elif action == "practice":
             await message.reply_text(
-                f"Скажи по-тайски и запиши голосовое:\n{item.phrase.phonetic}\n\n"
-                "Следующее голосовое проверю по этой фразе. Отменить: /cancel"
+                f"🎙 <b>Твоя очередь</b>\n{escape(item.phrase.phonetic)}\n\n"
+                "Запиши эту фразу по-тайски. Я проверю тоны в следующем голосовом.\n"
+                "Отменить: /cancel",
+                parse_mode=ParseMode.HTML,
             )
             self.store.arm_practice(user_id, item.id)
         elif action == "card":
@@ -327,7 +399,7 @@ async def setup_commands(application: Application) -> None:
     await application.bot.set_my_commands([
         BotCommand("start", "Что умеет Taika"),
         BotCommand("settings", "Я говорю как…"),
-        BotCommand("plan", "Тариф и лимит"),
+        BotCommand("plan", "Мой доступ и лимит"),
         BotCommand("cancel", "Отменить проверку"),
     ])
 
