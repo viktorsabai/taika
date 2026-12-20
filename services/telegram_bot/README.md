@@ -56,7 +56,7 @@
 ## Локальная проверка
 
 Из `services/telegram_bot` с Python 3.12+ (пакеты Debian/Ubuntu:
-`fonts-noto-core`, `libraqm0`, `libthai0` и `tzdata`):
+`fonts-inter`, `fonts-noto-core`, `libraqm0`, `libthai0` и `tzdata`):
 
 ```sh
 python3 -m venv .venv
@@ -68,12 +68,14 @@ python -m unittest discover -s tests -v
 Для ручного запуска задать `TELEGRAM_BOT_TOKEN` и `OPENAI_API_KEY` в окружении
 и выполнить `python -m taika_bot`. SQLite локально будет в `data/taika.db`,
 путь можно переопределить через `TAIKA_DB_PATH`. Для других путей к TTF-файлам
-есть `TAIKA_LATIN_FONT` и `TAIKA_THAI_FONT`. Автотестам ключи и сеть не нужны.
+есть `TAIKA_LATIN_FONT`, `TAIKA_READING_FONT` и `TAIKA_THAI_FONT`.
+Автотестам ключи и сеть не нужны.
 
-Файлы в `taika_bot/assets/` — копии `taika/Theme/Nexa-Book_0.otf` и
-`taika/Assets.xcassets/TaikaWordmark.imageset/TaikaWordmark@3x.png`, поскольку
-контекст Docker-сборки изолирован. В карточке используется тёмная палитра
-`TaikaDynamicColors` и порядок карточки Спикера: чтение, смысл, тайский оригинал.
-Для тайского остаётся Noto Sans Thai; Nexa не содержит тайских букв.
+В `taika_bot/assets/` скопирован `taika/Assets.xcassets/TaikaWordmark.imageset/TaikaWordmark@3x.png`,
+поскольку контекст Docker-сборки изолирован. У карточки тёмная палитра
+`TaikaDynamicColors` и градиент стрелок `Theme.Gradients.accentText`.
+Системный шрифт SwiftUI на Linux заменяет Inter Regular / SemiBold, тайский
+рисуется Noto Sans Thai. Как в Спикере, слог и стрелка вместе, между слогами
+пробелы. Каноническая фонетика для `/assess` не меняется.
 Разбиение тайских слов через `libthai` применяется только для отображения;
 в озвучку, копирование и проверку уходит исходный текст сервера.

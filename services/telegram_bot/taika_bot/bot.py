@@ -14,7 +14,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from .api import Phrase, ServiceError, Services
 from .card import render_card
 from .config import Config
-from .presentation import phrase_caption, reading, request_steps, tone_feedback
+from .presentation import display_pronunciation, phrase_caption, reading, request_steps, tone_feedback
 from .store import SavedPhrase, Store, bangkok_day
 
 LOG = logging.getLogger(__name__)
@@ -24,17 +24,21 @@ RUSSIAN_LIMIT = 120
 START_TITLE = "Привет! Я Тайка 🇹🇭"
 START = (
     f"<b>{START_TITLE}</b>\n"
-    "Напиши или запиши голосом то, что хочешь сказать по-русски. "
-    "Я покажу, как это звучит по-тайски и как прочитать фразу русскими буквами.\n\n"
+    "Я тут местная. Пиши или говори по-русски, тайский на мне.\n\n"
     "<i>Например: «Сколько стоит доехать до аэропорта?»</i>"
 )
-BUILDING = "⏳ Собираю фразу по-тайски…"
+BUILDING = (
+    "☝️ Секунду. Подберу слова, чтобы тебя поняли с первого раза.",
+    "☝️ Так, сейчас скажем по-нашему. Учебник можешь закрыть.",
+    "☝️ Собираю фразу. Сейчас скажем словами, а не руками.",
+)
+LISTENING = "🎙 Ну-ка, что ты хочешь сказать?"
 SERVICE_MESSAGES = {
-    "translate": "Не получилось перевести. Попробуй ещё раз или напиши короче.",
-    "transcribe": "Не получилось распознать голосовое. Попробуй ещё раз или напиши фразу.",
-    "tts": "Не получилось озвучить фразу. Попробуй ещё раз.",
-    "words": "Сейчас не получилось разобрать фразу по словам. Попробуй ещё раз.",
-    "assess": "Не получилось проверить запись. Попробуй произнести фразу ещё раз.",
+    "translate": "Фраза пока не складывается. Давай ещё раз, можно покороче.",
+    "transcribe": "Не разобрала голосовое. Ну-ка ещё раз, ближе к микрофону. Или напиши.",
+    "tts": "Я пока без голоса. Пришли фразу ещё раз, попробую озвучить.",
+    "words": "Слова пока не сложились в разбор. Нажми ещё раз, я попробую.",
+    "assess": "Не смогла проверить запись. Скажи ещё раз, не торопись.",
 }
 
 
@@ -143,10 +147,10 @@ class TaikaBot:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
             self.store.clear_practice(user_id)
-            await message.reply_text("Проверка отменена. Напиши или скажи следующую фразу по-русски.")
+            await message.reply_text("Ладно, без репетиции. Что ещё хочешь сказать по-тайски?")
 
     async def unsupported(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.effective_message.reply_text("Пришли текст или запиши голосовое прямо в Telegram.")
+        await update.effective_message.reply_text("Мне нужны слова. Напиши по-русски или запиши голосовое.")
 
     async def _download_voice(self, message: Message) -> bytes | None:
         voice = message.voice
@@ -197,8 +201,9 @@ class TaikaBot:
             )
             return
         politeness = self.store.politeness(user_id)
+        cue = BUILDING[message.message_id % len(BUILDING)]
         if message.voice:
-            async with progress(message, "🎙 Слушаю голосовое…") as status:
+            async with progress(message, LISTENING) as status:
                 voice = await self._download_voice(message)
                 if voice is None:
                     return
@@ -206,13 +211,13 @@ class TaikaBot:
                 if ru is None:
                     return
                 with suppress(TelegramError):
-                    await status.edit_text(BUILDING)
+                    await status.edit_text(cue)
                 phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         else:
             ru = await self._validate_ru(message, message.text)
             if ru is None:
                 return
-            async with progress(message, BUILDING):
+            async with progress(message, cue):
                 phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         if full_access and phrase is not None:
             await self._send_card(message, phrase.segments)
@@ -270,7 +275,7 @@ class TaikaBot:
             await message.reply_text("Время для проверки вышло. Нажми «Сказать самому» под фразой ещё раз.")
             self.store.clear_practice(user_id, message.message_id)
             return
-        async with progress(message, "🎙 Слушаю и проверяю тоны…"):
+        async with progress(message, "🎙 Так, где голос взлетел? Сейчас сверю с эталоном…"):
             voice = await self._download_voice(message)
             if voice is None:
                 return
@@ -291,7 +296,9 @@ class TaikaBot:
 
     async def _send_card(self, message: Message, steps: tuple[Phrase, ...]) -> None:
         try:
-            image = await asyncio.to_thread(render_card, steps, self.config.latin_font, self.config.thai_font)
+            image = await asyncio.to_thread(
+                render_card, steps, self.config.latin_font, self.config.thai_font, self.config.reading_font
+            )
             await message.reply_photo(InputFile(image, filename="taika.png"))
         except (OSError, ValueError, TelegramError) as exc:
             LOG.warning("Card failed (%s)", type(exc).__name__)
@@ -348,11 +355,11 @@ class TaikaBot:
             for position, step in enumerate(item.segments):
                 parts = step.parts
                 if not parts:
-                    async with progress(message, "Раскладываю по словам…"):
+                    async with progress(message, "Сейчас разберу по кусочкам. Тут всё не так страшно."):
                         parts = await self.services.words(step)
                     if parts:
                         self.store.set_parts(item, position, parts)
-                lines = "\n".join(f"{part.reading} — {part.meaning}" for part in parts)
+                lines = "\n".join(f"{display_pronunciation(part.reading)} · {part.meaning}" for part in parts)
                 title = f"{position + 1}. {step.ru}\n\n" if item.steps else ""
                 await message.reply_text(title + (lines[:2000] if lines else "Для этой реплики пока нет разбора."))
         elif action == "practice":
@@ -360,7 +367,7 @@ class TaikaBot:
                 options = [[_button(f"{position + 1} · {step.ru[:28]}", f"practice:{item.id}:{position}")]
                            for position, step in enumerate(item.segments)]
                 await message.reply_text(
-                    "<b>Скажем по одной реплике</b>\nВыбери, с какой начать.",
+                    "<b>Всё сразу не тараторим.</b>\nВыбери реплику. Пройдём её отдельно.",
                     parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(options),
                 )
                 self.store.clear_practice(user_id)
@@ -370,14 +377,15 @@ class TaikaBot:
             await message.reply_text(
                 f"🎙 <b>Твоя очередь{position}</b>\n"
                 f"<b>{escape(step.ru)}</b>\n{escape(reading(step))}\n\n"
-                "Послушай эталон и запиши эту реплику. /cancel — выйти.",
+                "Сначала послушай меня. Потом повтори эту реплику. Не гони, тон важнее скорости.\n\n"
+                "Выйти из репетиции: /cancel",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([[_button("Эталон ▶", f"listen:{item.id}:{index}")]]),
             )
             self.store.arm_practice(user_id, f"{item.id}:{index}")
         elif action == "listen":
             step = item.segments[index]
-            async with progress(message, "Готовлю эталон…"):
+            async with progress(message, "Сейчас покажу, как звучит эта реплика…"):
                 audio = await self.services.speak(step.thai)
                 await message.reply_voice(InputFile(audio, filename="taika.mp3"), caption=step.ru)
         elif action == "card":

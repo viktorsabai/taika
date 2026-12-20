@@ -9,7 +9,7 @@ from .api import Phrase
 
 ARROWS = "→↓↘↑↗"
 TONES = dict(zip(("Mid", "Low", "Falling", "High", "Rising"), ARROWS))
-NO_TONE = "Не удалось расслышать тон. Запиши фразу ещё раз в тихом месте, не торопясь."
+NO_TONE = "Тон я не расслышала. Ну-ка ещё раз: чуть ближе к микрофону и без спешки."
 THAI_RUN = re.compile(r"[\u0e01-\u0e3a\u0e40-\u0e4e]+")
 SENTENCE_END = re.compile(r"[.!?…]+[»”\")]*\s+| *\n+ *")
 ABBREVIATION = re.compile(r"(?:\b[а-яa-z]|\b(?:ул|г-н|д|кв|стр|корп|им|напр|руб))\.$", re.I)
@@ -66,24 +66,23 @@ def spaced_thai(text: str) -> str:
     return THAI_RUN.sub(split, text)
 
 
+def display_pronunciation(raw: str) -> str:
+    """Same visual units as iOS Speaker: a syllable and its arrow, spaced from the next."""
+    text = re.sub(r"[-‐‑‒–—−·]+", " ", raw.replace("\ufe0e", "").replace("\ufe0f", ""))
+    text = re.sub(rf"\s+([{ARROWS}])", r"\1", text)
+    text = re.sub(rf"([{ARROWS}])(?=[а-яё])", r"\1 ", text, flags=re.I)
+    return " ".join(text.split())
+
+
 def reading(phrase: Phrase) -> str:
-    def key(text: str) -> str:
-        return "".join(ch for ch in text.casefold() if ch.isalpha() or ch in ARROWS)
-
-    if phrase.parts and key("".join(p.reading for p in phrase.parts)) == key(phrase.phonetic):
-        return " · ".join(p.reading.strip() for p in phrase.parts)
-
-    # Do not replace the canonical reading with a partial glossary.
-    # A hyphen after an arrow is a syllable boundary *within* a word.
-    text = re.sub(rf"([{ARROWS}])(?=[а-яё])", r"\1 ", phrase.phonetic, flags=re.I)
-    return " · ".join(text.split())
+    return display_pronunciation(phrase.phonetic)
 
 
 def phrase_caption(steps: tuple[Phrase, ...], *, pretty: bool = True) -> str:
     blocks = []
     for index, phrase in enumerate(steps, 1):
         title = f"<b>{index}.</b> {escape(phrase.ru)}" if len(steps) > 1 else escape(phrase.ru)
-        pronunciation = reading(phrase) if pretty else phrase.phonetic
+        pronunciation = reading(phrase)
         thai = spaced_thai(phrase.thai) if pretty else phrase.thai
         blocks.append(f"{title}\n<b>{escape(pronunciation)}</b>\n{escape(thai)}")
     return "\n\n".join(blocks)
@@ -108,7 +107,7 @@ def tone_feedback(data: dict) -> list[str]:
         got = TONES.get(actual, "") if isinstance(actual, str) else ""
         if not want or not got:
             unheard += 1
-            row = f"— <b>{label}{want}</b> · не расслышала"
+            row = f"○ <b>{label}{want}</b> · не расслышала"
         elif want == got:
             matches += 1
             row = f"✓ <b>{label}{want}</b> · похоже"
@@ -118,14 +117,14 @@ def tone_feedback(data: dict) -> list[str]:
         rows.append(row)
     if not matches and not retries:
         return [NO_TONE]
-    summary = f"<b>Сравним с эталоном</b>\n✓ Похоже: {matches}  ·  ↻ Повтори: {retries}"
+    summary = f"<b>Ну-ка, сверим тоны</b>\n✓ Похоже: {matches}  ·  ↻ Повтори: {retries}"
     if unheard:
-        summary += f"  ·  — Не слышно: {unheard}"
+        summary += f"  ·  ○ Не слышно: {unheard}"
     messages = [summary]
     for row in rows:
         if len(messages[-1]) + len(row) + 2 > 3500:
             messages.append(row)
         else:
             messages[-1] += f"\n{row}"
-    messages[-1] += "\n\n<i>Это подсказка по тонам. Сначала послушай эталон.</i>"
+    messages[-1] += "\n\n<i>Не гони. Сначала послушай меня: это подсказка по тонам, не экзамен.</i>"
     return messages
