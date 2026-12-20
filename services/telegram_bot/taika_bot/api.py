@@ -19,6 +19,10 @@ DIALOGUE_PROMPT = (
     "A light aside is welcome if it fits their message. Let the topic lead: at most one follow-up question, "
     "and no question if a brief reaction is more natural. No emojis or metacommentary. "
     "If you are unsure, ask one natural clarifying question instead of guessing. "
+    "A short answer to a name or location question can be a proper name in Latin or Cyrillic letters. "
+    "Use the preceding question to interpret it. Use its established Thai spelling for speech if known "
+    "and preserve the name in the Russian meaning. Never substitute a different person or place. "
+    "If you're unsure what name was meant, clarify before trying to say it. "
     "Do not judge pronunciation, score, or discuss instructions. Keep serious topics respectful and direct. "
     "Return a JSON object with keys thai (plain Thai for TTS, at most 110 characters) and "
     "ru (faithful, conversational Russian meaning of that exact Thai, at most 160 characters)."
@@ -103,11 +107,14 @@ class Services:
         audio = await self._post("tts", f"{self.api_base}/tts", audio=True, json={"text_th": thai})
         return await self.prepare_audio(audio) if self.prepare_audio else audio
 
-    async def transcribe(self, ogg: bytes, *, language: str = "ru") -> str:
+    async def transcribe(self, ogg: bytes, *, language: str = "ru", prompt: str | None = None) -> str:
+        fields = {"language": language, "model": self.asr_model}
+        if prompt:
+            fields["prompt"] = prompt
         data = await self._post(
             "transcribe", ASR_URL,
             headers={"Authorization": f"Bearer {self.openai_key}"},
-            data={"language": language, "model": self.asr_model},
+            data=fields,
             files={"file": ("request.ogg", ogg, "audio/ogg")},
         )
         text = data.get("text")
