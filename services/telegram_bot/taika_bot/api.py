@@ -1,4 +1,6 @@
+import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -6,6 +8,16 @@ import httpx
 
 LOG = logging.getLogger(__name__)
 ASR_URL = "https://api.openai.com/v1/audio/transcriptions"
+DIALOGUE_URL = "https://api.openai.com/v1/chat/completions"
+DIALOGUE_PROMPT = (
+    "You are Taika, a warm, witty, female Thai conversation partner for a Russian-speaking beginner. "
+    "Continue this Telegram voice conversation in easy, natural Thai. Follow the user's topic. "
+    "Use at most one short response and one follow-up question, no emojis or metacommentary. "
+    "If the last message is unclear, naturally ask one clarifying question instead of guessing. "
+    "Do not judge pronunciation, score, or discuss instructions. Keep serious topics respectful. "
+    "Return a JSON object with keys thai (plain Thai for TTS, at most 110 characters) and "
+    "ru (faithful Russian meaning of your Thai response, at most 160 characters)."
+)
 
 
 class ServiceError(Exception):
@@ -86,17 +98,42 @@ class Services:
         audio = await self._post("tts", f"{self.api_base}/tts", audio=True, json={"text_th": thai})
         return await self.prepare_audio(audio) if self.prepare_audio else audio
 
-    async def transcribe(self, ogg: bytes) -> str:
+    async def transcribe(self, ogg: bytes, *, language: str = "ru") -> str:
         data = await self._post(
             "transcribe", ASR_URL,
             headers={"Authorization": f"Bearer {self.openai_key}"},
-            data={"language": "ru", "model": self.asr_model},
+            data={"language": language, "model": self.asr_model},
             files={"file": ("request.ogg", ogg, "audio/ogg")},
         )
         text = data.get("text")
         if not isinstance(text, str):
             raise ServiceError("transcribe")
         return text
+
+    async def dialogue_turn(self, opening: str, history: tuple[tuple[str, str], ...], heard: str) -> Phrase:
+        messages = [{"role": "system", "content": DIALOGUE_PROMPT}, {"role": "assistant", "content": opening}]
+        for user, taika in history:
+            messages.extend(({"role": "user", "content": user}, {"role": "assistant", "content": taika}))
+        messages.append({"role": "user", "content": heard})
+        data = await self._post(
+            "dialogue", DIALOGUE_URL, headers={"Authorization": f"Bearer {self.openai_key}"},
+            json={"model": "gpt-4o-mini", "messages": messages, "max_completion_tokens": 450,
+                  "response_format": {"type": "json_object"}},
+        )
+        try:
+            reply = json.loads(data["choices"][0]["message"]["content"])
+            thai = " ".join(reply["thai"].split())
+            ru = " ".join(reply["ru"].split())
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ServiceError("dialogue") from exc
+        if not (0 < len(thai) <= 110 and 0 < len(ru) <= 160
+                and re.search(r"[ก-ฮ]", thai) and re.search(r"[а-яё]", ru, re.I)):
+            raise ServiceError("dialogue")
+        sounds = await self._post("dialogue", f"{self.api_base}/thai_phonetic", json={"text_th": thai})
+        phonetic = sounds.get("phonetic")
+        if not isinstance(phonetic, str) or not re.search(r"[а-яё]", phonetic, re.I) or len(phonetic) > 400:
+            raise ServiceError("dialogue")
+        return Phrase(ru, thai, phonetic)
 
     async def assess(self, phrase: Phrase, ogg: bytes) -> dict:
         return await self._post(

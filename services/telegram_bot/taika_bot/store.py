@@ -7,6 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .api import Part, Phrase
+from .dialogue import Dialogue
 
 BANGKOK = ZoneInfo("Asia/Bangkok")
 PHRASE_TTL = 7 * 24 * 60 * 60
@@ -69,6 +70,11 @@ class Store:
                 parts TEXT NOT NULL,
                 PRIMARY KEY (phrase_id, position)
             );
+            CREATE TABLE IF NOT EXISTS dialogues (
+                user_id INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
         """)
         self.next_cleanup = 0.0
         self._purge(time.time())
@@ -85,6 +91,40 @@ class Store:
     def politeness(self, user_id: int) -> str:
         row = self.db.execute("SELECT politeness FROM users WHERE id = ?", (user_id,)).fetchone()
         return row["politeness"] if row else "female"
+
+    def dialogue(self, user_id: int) -> Dialogue | None:
+        row = self.db.execute("SELECT payload, updated_at FROM dialogues WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row["payload"])
+        return Dialogue(
+            id=data["id"],
+            latest=Phrase(*data["latest"]),
+            history=tuple(tuple(turn) for turn in data["history"]),
+            hint=Phrase(*data["hint"]) if data["hint"] else None,
+            help_pending=data["help_pending"],
+            hints_used=data["hints_used"],
+            last_input=data["last_input"],
+            updated_at=row["updated_at"],
+        )
+
+    def save_dialogue(self, user_id: int, state: Dialogue) -> None:
+        def pack(phrase: Phrase | None) -> tuple[str, str, str] | None:
+            return (phrase.ru, phrase.thai, phrase.phonetic) if phrase else None
+
+        payload = json.dumps({
+            "id": state.id, "latest": pack(state.latest), "history": state.history, "hint": pack(state.hint),
+            "help_pending": state.help_pending, "hints_used": state.hints_used, "last_input": state.last_input,
+        }, ensure_ascii=False)
+        with self.db:
+            self.db.execute("""
+                INSERT INTO dialogues (user_id, payload, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+            """, (user_id, payload, time.time()))
+
+    def clear_dialogue(self, user_id: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM dialogues WHERE user_id = ?", (user_id,))
 
     def set_politeness(self, user_id: int, politeness: str) -> None:
         with self.db:
