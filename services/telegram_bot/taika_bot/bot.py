@@ -284,14 +284,27 @@ class TaikaBot:
         return time.time() - state.updated_at >= DIALOGUE_TTL
 
     @staticmethod
-    def _dialogue_buttons(state: Dialogue, *, show_meaning: bool = True) -> InlineKeyboardMarkup:
+    def _dialogue_buttons(
+        state: Dialogue, *, show_meaning: bool = True, meaning_visible: bool = False,
+    ) -> InlineKeyboardMarkup:
         key = f"{state.id}:{len(state.history)}"
-        row = [_button("Что ты сказала?", f"dlg:meaning:{key}")] if show_meaning else []
+        row = []
+        if show_meaning:
+            row.append(_button("Скрыть перевод", f"dlg:hide:{key}") if meaning_visible else
+                       _button("Перевод ответа", f"dlg:meaning:{key}"))
         if len(state.history) < DIALOGUE_TURNS and state.hints_used < DIALOGUE_HINTS:
-            row.append(_button("Как сказать?", f"dlg:help:{key}"))
+            row.append(_button("Помоги ответить", f"dlg:help:{key}"))
         rows = [row] if row else []
         rows.append([_button("Закончить диалог", f"dlg:end:{key}")])
         return InlineKeyboardMarkup(rows)
+
+    @staticmethod
+    def _dialogue_instruction(state: Dialogue) -> str:
+        if not state.history:
+            return "Я начну, а ты ответь голосовым по-тайски. Если застрянешь, я рядом."
+        if len(state.history) == DIALOGUE_TURNS:
+            return "На этом остановимся? Нажми «Закончить диалог»."
+        return "Твой ход."
 
     async def dialog(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user_id, message = update.effective_user.id, update.effective_message
@@ -314,7 +327,7 @@ class TaikaBot:
                 await self._dialogue_help_prompt(message, state)
             else:
                 text = ("Нажми «Закончить диалог», и подведём итог." if len(state.history) == DIALOGUE_TURNS
-                        else "Мы ещё разговариваем. Присылай реплику по-тайски или нажми «Как сказать?».")
+                        else "Мы ещё разговариваем. Ответь по-тайски или нажми «Помоги ответить».")
                 await message.reply_text(text, reply_markup=self._dialogue_buttons(state))
             return
         self.store.clear_practice(user_id)
@@ -323,15 +336,19 @@ class TaikaBot:
         async with progress(message, "Сейчас поздороваюсь…"):
             await self._dialogue_voice(
                 message, state.latest, self._dialogue_buttons(state),
-                "Я начну, а ты ответь голосовым по-тайски. Если застрянешь, я рядом.",
+                self._dialogue_instruction(state),
             )
         self.store.save_dialogue(user_id, state)
+
+    @staticmethod
+    def _dialogue_caption(phrase: Phrase, instruction: str, *, show_russian: bool = False) -> str:
+        russian = f"<b>По-русски:</b> {escape(display_russian(phrase.ru))}\n\n" if show_russian else ""
+        return f"{russian}<b>{escape(reading(phrase))}</b>\n{escape(spaced_thai(phrase.thai))}\n\n{instruction}"
 
     async def _dialogue_voice(
         self, message: Message, phrase: Phrase, markup: InlineKeyboardMarkup, instruction: str, *, hint: bool = False,
     ) -> None:
-        russian = f"{escape(display_russian(phrase.ru))}\n\n" if hint else ""
-        caption = f"{russian}<b>{escape(reading(phrase))}</b>\n{escape(spaced_thai(phrase.thai))}\n\n{instruction}"
+        caption = self._dialogue_caption(phrase, instruction, show_russian=hint)
         if _caption_size(caption) > 1024 or len(phrase.thai) > 400:
             raise ServiceError("dialogue")
         audio = await self.services.speak(phrase.thai)
@@ -374,8 +391,8 @@ class TaikaBot:
             else:
                 if not has_thai(text):
                     await message.reply_text(
-                        "Я не разобрала. Попробуй по-тайски ещё раз. Застрял? Жми «Как сказать?».",
-                        reply_markup=self._dialogue_buttons(state),
+                        "Я не разобрала. Скажи ещё раз по-тайски. Если не хватает слов, помогу ответить.",
+                        reply_markup=self._dialogue_buttons(state, show_meaning=False),
                     )
                     return
                 if len(text) > RUSSIAN_LIMIT:
@@ -385,9 +402,9 @@ class TaikaBot:
                 next_state = replace(
                     state, latest=reply, history=(*state.history, (text, reply.thai)), last_input=message.message_id,
                 )
-                tail = ("На этом остановимся? Нажми «Закончить диалог»." if len(next_state.history) == DIALOGUE_TURNS
-                        else "Твой ход.")
-                await self._dialogue_voice(message, reply, self._dialogue_buttons(next_state), tail)
+                await self._dialogue_voice(
+                    message, reply, self._dialogue_buttons(next_state), self._dialogue_instruction(next_state),
+                )
         self.store.save_dialogue(user_id, next_state)
 
     async def dialog_end(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -426,8 +443,8 @@ class TaikaBot:
         if dialogue_id != state.id or int(revision) != len(state.history):
             await message.reply_text("Это кнопка от старой реплики. Нужные кнопки — под последним голосовым.")
             return
-        if action == "meaning":
-            await message.reply_text(f"Я сказала: «{display_russian(state.latest.ru)}»")
+        if action in ("meaning", "hide"):
+            await self._dialogue_meaning(message, state, show=action == "meaning")
         elif action == "end":
             await self._finish_dialogue(message, user_id, state)
         elif action == "back":
@@ -441,10 +458,35 @@ class TaikaBot:
     async def _dialogue_help_prompt(message: Message, state: Dialogue) -> None:
         key = f"{state.id}:{len(state.history)}"
         await message.reply_text(
-            "Скажи или напиши по-русски, что хочешь ответить. Возьмём только эту реплику.",
-            reply_markup=InlineKeyboardMarkup([[_button("Назад на тайский", f"dlg:back:{key}")],
+            "<b>Помогу ответить по-тайски.</b>\nСледующее сообщение — по-русски, текстом или голосом. "
+            "Например: «Я сегодня работаю».",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[_button("Продолжить по-тайски", f"dlg:back:{key}")],
                                                [_button("Закончить диалог", f"dlg:end:{key}")]]),
+            reply_parameters=(
+                ReplyParameters(message.message_id, allow_sending_without_reply=True) if message.voice else None
+            ),
         )
+
+    async def _dialogue_meaning(self, message: Message, state: Dialogue, *, show: bool) -> None:
+        # A previous release also placed the meaning button under text-only messages.
+        if message.voice:
+            caption = self._dialogue_caption(state.latest, self._dialogue_instruction(state), show_russian=show)
+            if _caption_size(caption) <= 1024:
+                try:
+                    await message.edit_caption(
+                        caption, parse_mode=ParseMode.HTML,
+                        reply_markup=self._dialogue_buttons(state, meaning_visible=show),
+                    )
+                    return
+                except BadRequest as exc:
+                    if "message is not modified" in str(exc).lower():
+                        return
+        if show:
+            await message.reply_text(
+                f"По-русски: {display_russian(state.latest.ru)}",
+                reply_parameters=ReplyParameters(message.message_id, allow_sending_without_reply=True),
+            )
 
     async def _translate(self, message: Message, user_id: int) -> None:
         day = bangkok_day()
@@ -685,7 +727,7 @@ def register(application: Application, bot: TaikaBot) -> None:
         bot.callback, pattern=re.compile(
             r"^(?:(?:replay|words):[0-9a-f]{32}|card:[0-9a-f]{32}(?::(?:say|show))?|practice:[0-9a-f]{32}(?::[0-3])?|"
             r"listen:[0-9a-f]{32}:[0-3]|style:(?:female|male)|plan|dialog|"
-            r"dlg:(?:help|meaning|back|end):[0-9a-f]{32}:[0-8])\Z"
+            r"dlg:(?:help|meaning|hide|back|end):[0-9a-f]{32}:[0-8])\Z"
         )
     ))
     application.add_error_handler(on_error)
