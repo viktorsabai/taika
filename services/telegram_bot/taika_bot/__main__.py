@@ -41,7 +41,10 @@ def main() -> None:
             .post_shutdown(close_client)
             .build()
         )
-        services = Services(client, config.api_base, config.openai_key, config.asr_model, prepare_audio=slow_speech)
+        services = Services(
+            client, config.api_base, config.openai_key, config.asr_model,
+            dialogue_model=config.dialogue_model, prepare_audio=slow_speech,
+        )
         register(application, TaikaBot(config, services, store))
         application.run_polling(allowed_updates=["message", "callback_query"])
     except InvalidToken:

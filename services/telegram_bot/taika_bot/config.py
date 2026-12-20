@@ -14,7 +14,8 @@ class Config:
     daily_limit: int = 5
     owner_user_id: int | None = None
     pilot_user_ids: frozenset[int] = frozenset()
-    asr_model: str = "gpt-4o-mini-transcribe"
+    asr_model: str = "gpt-transcribe"
+    dialogue_model: str = "gpt-6-luna"
     latin_font: str = "Inter-Regular"
     reading_font: str = "Inter-SemiBold"
     thai_font: str = "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"
@@ -57,7 +58,8 @@ class Config:
             daily_limit=limit,
             owner_user_id=owner_id,
             pilot_user_ids=pilot_ids,
-            asr_model=os.getenv("TAIKA_ASR_MODEL", cls.asr_model),
+            asr_model=os.getenv("TAIKA_ASR_MODEL", "").strip() or cls.asr_model,
+            dialogue_model=os.getenv("TAIKA_DIALOGUE_MODEL", "").strip() or cls.dialogue_model,
             latin_font=os.getenv("TAIKA_LATIN_FONT", cls.latin_font),
             reading_font=os.getenv("TAIKA_READING_FONT", cls.reading_font),
             thai_font=os.getenv("TAIKA_THAI_FONT", cls.thai_font),

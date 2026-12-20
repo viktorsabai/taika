@@ -63,12 +63,13 @@ def parse_parts(raw: object) -> tuple[Part, ...]:
 class Services:
     def __init__(
         self, client: httpx.AsyncClient, api_base: str, openai_key: str, asr_model: str,
-        *, prepare_audio: Callable[[bytes], Awaitable[bytes]] | None = None,
+        *, dialogue_model: str, prepare_audio: Callable[[bytes], Awaitable[bytes]] | None = None,
     ):
         self.client = client
         self.api_base = api_base
         self.openai_key = openai_key
         self.asr_model = asr_model
+        self.dialogue_model = dialogue_model
         self.prepare_audio = prepare_audio
 
     async def _post(self, step: str, url: str, *, audio: bool = False, **kwargs):
@@ -108,7 +109,8 @@ class Services:
         return await self.prepare_audio(audio) if self.prepare_audio else audio
 
     async def transcribe(self, ogg: bytes, *, language: str = "ru", prompt: str | None = None) -> str:
-        fields = {"language": language, "model": self.asr_model}
+        language_field = "languages[]" if self.asr_model == "gpt-transcribe" else "language"
+        fields = {language_field: language, "model": self.asr_model}
         if prompt:
             fields["prompt"] = prompt
         data = await self._post(
@@ -127,10 +129,13 @@ class Services:
         for user, taika in history:
             messages.extend(({"role": "user", "content": user}, {"role": "assistant", "content": taika}))
         messages.append({"role": "user", "content": heard})
+        body = {"model": self.dialogue_model, "messages": messages, "max_completion_tokens": 450,
+                "response_format": {"type": "json_object"}}
+        if self.dialogue_model.startswith("gpt-6"):
+            body["reasoning_effort"] = "none"
         data = await self._post(
             "dialogue", DIALOGUE_URL, headers={"Authorization": f"Bearer {self.openai_key}"},
-            json={"model": "gpt-4o-mini", "messages": messages, "max_completion_tokens": 450,
-                  "response_format": {"type": "json_object"}},
+            json=body,
         )
         try:
             reply = json.loads(data["choices"][0]["message"]["content"])

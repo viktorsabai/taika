@@ -111,7 +111,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.telegram = TelegramStub()
         self.app = Application.builder().token(self.config.bot_token).request(self.telegram).updater(None).build()
         self.bot = TaikaBot(self.config, Services(
-            self.client, self.config.api_base, self.config.openai_key, self.config.asr_model
+            self.client, self.config.api_base, self.config.openai_key, self.config.asr_model,
+            dialogue_model=self.config.dialogue_model,
         ), self.store)
         register(self.app, self.bot)
         await self.app.initialize()
@@ -152,7 +153,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(503)
             return httpx.Response(200, json={"parts": [{"p": READING, "m": "приветствие"}]})
         if path == "/v1/audio/transcriptions":
-            thai = b'name="language"\r\n\r\nth\r\n' in request.content
+            thai = b'name="languages[]"\r\n\r\nth\r\n' in request.content
             return httpx.Response(200, json={"text": self.thai_asr_text if thai else self.asr_text})
         if path == "/v1/chat/completions":
             thai, ru = self.dialogue_reply
@@ -276,7 +277,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         asr = self.requests("/v1/audio/transcriptions")[0]
         self.assertEqual(asr.headers["authorization"], "Bearer mock-key")
         self.assertIn(b'filename="request.ogg"', asr.content)
-        self.assertIn(b'name="language"\r\n\r\nru\r\n', asr.content)
+        self.assertIn(b'name="model"\r\n\r\ngpt-transcribe\r\n', asr.content)
+        self.assertIn(b'name="languages[]"\r\n\r\nru\r\n', asr.content)
+        self.assertNotIn(b'name="language"', asr.content)
         self.assertIn(OGG, asr.content)
         translation = self.requests("/smart_speaker")[0]
         self.assertNotIn("authorization", translation.headers)
@@ -287,6 +290,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls("sendMessage")[0]["text"], LISTENING)
         self.assertIn(self.calls("editMessageText")[-1]["text"], BUILDING)
         self.assertEqual(self.calls("deleteMessage")[-1]["message_id"], 1001)
+
+    async def test_legacy_transcription_override_uses_the_singular_language_hint(self):
+        services = Services(self.client, self.config.api_base, self.config.openai_key, "gpt-4o-mini-transcribe",
+                            dialogue_model=self.config.dialogue_model)
+        await services.transcribe(OGG)
+        asr, = self.requests("/v1/audio/transcriptions")
+        self.assertIn(b'name="language"\r\n\r\nru\r\n', asr.content)
+        self.assertNotIn(b'name="languages[]"', asr.content)
 
     async def test_airport_voice_updates_one_waiting_message_after_recognition(self):
         self.asr_text = "Сколько стоит доехать до аэропорта?"
@@ -395,7 +406,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.voice(message_id=502)  # duplicates don't generate a second reply
         requests = self.requests("/v1/chat/completions")
         self.assertEqual(len(requests), 2)
-        prompt, *recent = json.loads(requests[-1].content)["messages"]
+        payload = json.loads(requests[-1].content)
+        self.assertEqual(payload["model"], "gpt-6-luna")
+        self.assertEqual(payload["reasoning_effort"], "none")
+        prompt, *recent = payload["messages"]
         self.assertIn("ขอบคุณที่ถามนะคะ", prompt["content"])
         self.assertIn("everyday Central Thai", prompt["content"])
         self.assertEqual([(entry["role"], entry["content"]) for entry in recent],
@@ -403,7 +417,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                           ("assistant", DIALOGUE_REPLY), ("user", DIALOGUE_HEARD)])
         asr = self.requests("/v1/audio/transcriptions")
         for request, language in zip(asr, (b"th", b"ru", b"th"), strict=True):
-            self.assertIn(b'name="language"\r\n\r\n' + language + b"\r\n", request.content)
+            self.assertIn(b'name="languages[]"\r\n\r\n' + language + b"\r\n", request.content)
         self.assertIn(OPENING.thai.encode(), asr[0].content)
         self.assertNotIn(b'name="prompt"', asr[1].content)
         self.assertIn(DIALOGUE_REPLY.encode(), asr[2].content)
