@@ -3,7 +3,7 @@ import logging
 import re
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
-from html import escape
+from html import escape, unescape
 from uuid import uuid4
 
 from telegram import BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, Update
@@ -14,35 +14,31 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from .api import Phrase, ServiceError, Services
 from .card import render_card
 from .config import Config
+from .presentation import display_pronunciation, phrase_caption, reading, request_steps, tone_feedback
 from .store import SavedPhrase, Store, bangkok_day
 
 LOG = logging.getLogger(__name__)
 VOICE_SECONDS = 30
 VOICE_BYTES = 2 * 1024 * 1024
 RUSSIAN_LIMIT = 120
-TONE_NAMES = {"Mid": "средний", "Low": "низкий", "Falling": "нисходящий", "High": "высокий", "Rising": "восходящий"}
-TONE_TIPS = {
-    "Mid": "Держи голос ровно, на обычной высоте.",
-    "Low": "Произнеси слог чуть ниже обычного.",
-    "Falling": "Начни выше и опусти голос к концу слога.",
-    "High": "Произнеси слог выше обычного.",
-    "Rising": "Начни ниже и подними голос к концу слога.",
-}
-NO_TONE = "Не удалось расслышать тон. Запиши фразу ещё раз в тихом месте, не торопясь."
 START_TITLE = "Привет! Я Тайка 🇹🇭"
 START = (
     f"<b>{START_TITLE}</b>\n"
-    "Напиши или запиши голосом то, что хочешь сказать по-русски. "
-    "Я покажу, как это звучит по-тайски и как прочитать фразу русскими буквами.\n\n"
+    "Я тут местная. Пиши или говори по-русски, тайский на мне.\n\n"
     "<i>Например: «Сколько стоит доехать до аэропорта?»</i>"
 )
-BUILDING = "⏳ Собираю фразу по-тайски…"
+BUILDING = (
+    "☝️ Секунду. Подберу слова, чтобы тебя поняли с первого раза.",
+    "☝️ Так, сейчас скажем по-нашему. Учебник можешь закрыть.",
+    "☝️ Собираю фразу. Сейчас скажем словами, а не руками.",
+)
+LISTENING = "🎙 Ну-ка, что ты хочешь сказать?"
 SERVICE_MESSAGES = {
-    "translate": "Не получилось перевести. Попробуй ещё раз или напиши короче.",
-    "transcribe": "Не получилось распознать голосовое. Попробуй ещё раз или напиши фразу.",
-    "tts": "Не получилось озвучить фразу. Попробуй ещё раз.",
-    "words": "Сейчас не получилось разобрать фразу по словам. Попробуй ещё раз.",
-    "assess": "Не получилось проверить запись. Попробуй произнести фразу ещё раз.",
+    "translate": "Фраза пока не складывается. Давай ещё раз, можно покороче.",
+    "transcribe": "Не разобрала голосовое. Ну-ка ещё раз, ближе к микрофону. Или напиши.",
+    "tts": "Я пока без голоса. Пришли фразу ещё раз, попробую озвучить.",
+    "words": "Слова пока не сложились в разбор. Нажми ещё раз, я попробую.",
+    "assess": "Не смогла проверить запись. Скажи ещё раз, не торопись.",
 }
 
 
@@ -58,7 +54,7 @@ def phrase_buttons(phrase_id: str, phrase: Phrase, full_access: bool) -> InlineK
     ]
     secondary = []
     if len(phrase.thai.encode("utf-16-le")) // 2 <= 256:
-        secondary.append(InlineKeyboardButton("Скопировать тайский", copy_text=CopyTextButton(phrase.thai)))
+        secondary.append(InlineKeyboardButton("Копировать Thai", copy_text=CopyTextButton(phrase.thai)))
     if full_access:
         secondary.append(_button("Карточка", f"card:{phrase_id}"))
     if secondary:
@@ -74,43 +70,6 @@ async def progress(message: Message, text: str):
     finally:
         with suppress(TelegramError):
             await status.delete()
-
-
-def assessment_text(data: dict) -> str:
-    syllables = data.get("syllables")
-    if not isinstance(syllables, list):
-        return NO_TONE
-    heard, missed, unknown = 0, [], []
-    for index, syllable in enumerate(syllables, 1):
-        if not isinstance(syllable, dict):
-            continue
-        expected, actual = syllable.get("tone_expected"), syllable.get("tone_actual")
-        if not isinstance(expected, str) or expected not in TONE_NAMES:
-            continue
-        if not isinstance(actual, str) or actual not in TONE_NAMES:
-            unknown.append(index)
-            continue
-        heard += 1
-        if actual != expected:
-            score = syllable.get("tone_score")
-            label = syllable.get("syllable")
-            reading = f" («{label}»)" if isinstance(label, str) and re.search("[а-яё]", label, re.I) else ""
-            missed.append((score if type(score) in (int, float) else 100, index, reading, expected, actual))
-    if not heard:
-        return NO_TONE
-    score = data.get("total_score")
-    lines = [f"Оценка тонов: {score}/100."] if type(score) is int and 0 <= score <= 100 else []
-    for _, index, reading, expected, actual in sorted(missed)[:2]:
-        lines.append(
-            f"Слог {index}{reading}: нужен {TONE_NAMES[expected]} тон, прозвучал {TONE_NAMES[actual]}. "
-            f"{TONE_TIPS[expected]}"
-        )
-    if unknown:
-        indexes = ", ".join(str(index) for index in unknown[:3])
-        lines.append(f"Не расслышал тон в слогах: {indexes}. Попробуй произнести их отчётливее.")
-    if not missed and not unknown:
-        lines.append("Все услышанные тоны совпали с образцом.")
-    return "\n".join(lines)
 
 
 class TaikaBot:
@@ -188,10 +147,10 @@ class TaikaBot:
         user_id, message = update.effective_user.id, update.effective_message
         async with self._lock(user_id):
             self.store.clear_practice(user_id)
-            await message.reply_text("Проверка отменена. Напиши или скажи следующую фразу по-русски.")
+            await message.reply_text("Ладно, без репетиции. Что ещё хочешь сказать по-тайски?")
 
     async def unsupported(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.effective_message.reply_text("Пришли текст или запиши голосовое прямо в Telegram.")
+        await update.effective_message.reply_text("Мне нужны слова. Напиши по-русски или запиши голосовое.")
 
     async def _download_voice(self, message: Message) -> bytes | None:
         voice = message.voice
@@ -242,8 +201,9 @@ class TaikaBot:
             )
             return
         politeness = self.store.politeness(user_id)
+        cue = BUILDING[message.message_id % len(BUILDING)]
         if message.voice:
-            async with progress(message, "🎙 Слушаю голосовое…") as status:
+            async with progress(message, LISTENING) as status:
                 voice = await self._download_voice(message)
                 if voice is None:
                     return
@@ -251,16 +211,16 @@ class TaikaBot:
                 if ru is None:
                     return
                 with suppress(TelegramError):
-                    await status.edit_text(BUILDING)
+                    await status.edit_text(cue)
                 phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         else:
             ru = await self._validate_ru(message, message.text)
             if ru is None:
                 return
-            async with progress(message, BUILDING):
+            async with progress(message, cue):
                 phrase = await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
         if full_access and phrase is not None:
-            await self._send_card(message, phrase)
+            await self._send_card(message, phrase.segments)
 
     @staticmethod
     async def _validate_ru(message: Message, text: str) -> str | None:
@@ -271,46 +231,74 @@ class TaikaBot:
         if len(ru) > RUSSIAN_LIMIT:
             await message.reply_text("Фраза длиннее 120 символов. Сократи её или раздели на две.")
             return None
-        return ru
+        return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
 
     async def _send_phrase(
         self, message: Message, user_id: int, ru: str, politeness: str, quota_day: str | None
-    ) -> Phrase | None:
-        phrase = await self.services.translate(ru, politeness)
-        if len(phrase.caption.encode("utf-16-le")) // 2 > 1024:
+    ) -> SavedPhrase | None:
+        steps = tuple(await asyncio.gather(*(self.services.translate(step, politeness) for step in request_steps(ru))))
+        phrase = steps[0] if len(steps) == 1 else Phrase(
+            " ".join(step.ru for step in steps),
+            "\n\n".join(step.thai for step in steps),
+            "\n\n".join(step.phonetic for step in steps),
+        )
+        caption = phrase_caption(steps)
+
+        def caption_size(html: str) -> int:
+            return len(unescape(re.sub(r"</?b>", "", html)).encode("utf-16-le")) // 2
+
+        if caption_size(caption) > 1024:
+            caption = phrase_caption(steps, pretty=False)
+        if caption_size(caption) > 1024 or len(phrase.thai) > 400:
             await message.reply_text("Перевод получился слишком длинным. Раздели фразу на две.")
             return None
         audio = await self.services.speak(phrase.thai)
         phrase_id = uuid4().hex
         await message.reply_voice(
             InputFile(audio, filename="taika.mp3"),
-            caption=f"<b>{escape(phrase.ru)}</b>\n\n{escape(phrase.thai)}\n<i>{escape(phrase.phonetic)}</i>",
+            caption=caption,
             parse_mode=ParseMode.HTML, reply_markup=phrase_buttons(phrase_id, phrase, quota_day is None),
         )
-        self.store.delivered(user_id, message.message_id, SavedPhrase(phrase_id, phrase), quota_day)
-        return phrase
+        item = SavedPhrase(phrase_id, phrase, steps if len(steps) > 1 else ())
+        self.store.delivered(user_id, message.message_id, item, quota_day)
+        return item
 
-    async def _practice(self, message: Message, user_id: int, phrase_id: str) -> None:
+    async def _practice(self, message: Message, user_id: int, target: str) -> None:
         if not self._has_full_access(user_id):
             await self._locked_feature(message, "practice")
             self.store.clear_practice(user_id, message.message_id)
             return
-        item = self.store.practice_phrase(user_id, phrase_id)
-        if item is None:
+        item = self.store.practice_phrase(user_id, target)
+        slot = target.partition(":")[2]
+        index = int(slot) if slot.isdigit() else 0
+        if item is None or index >= len(item.segments):
             await message.reply_text("Время для проверки вышло. Нажми «Сказать самому» под фразой ещё раз.")
             self.store.clear_practice(user_id, message.message_id)
             return
-        async with progress(message, "🎙 Слушаю и проверяю тоны…"):
+        async with progress(message, "🎙 Так, где голос взлетел? Сейчас сверю с эталоном…"):
             voice = await self._download_voice(message)
             if voice is None:
                 return
-            result = await self.services.assess(item.phrase, voice)
-        await message.reply_text(assessment_text(result))
+            result = await self.services.assess(item.segments[index], voice)
+        buttons = [
+            _button("Эталон ▶", f"listen:{item.id}:{index}"),
+            _button("Повторить", f"practice:{item.id}:{index}"),
+        ]
+        if index + 1 < len(item.segments):
+            buttons.append(_button("Дальше", f"practice:{item.id}:{index + 1}", style="primary"))
+        feedback = tone_feedback(result)
+        for page, text in enumerate(feedback):
+            await message.reply_text(
+                text, parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([buttons]) if page == len(feedback) - 1 else None,
+            )
         self.store.clear_practice(user_id, message.message_id)
 
-    async def _send_card(self, message: Message, phrase: Phrase) -> None:
+    async def _send_card(self, message: Message, steps: tuple[Phrase, ...]) -> None:
         try:
-            image = await asyncio.to_thread(render_card, phrase, self.config.latin_font, self.config.thai_font)
+            image = await asyncio.to_thread(
+                render_card, steps, self.config.latin_font, self.config.thai_font, self.config.reading_font
+            )
             await message.reply_photo(InputFile(image, filename="taika.png"))
         except (OSError, ValueError, TelegramError) as exc:
             LOG.warning("Card failed (%s)", type(exc).__name__)
@@ -354,31 +342,54 @@ class TaikaBot:
         if action == "plan":
             await self._show_plan(message, user_id)
             return
-        item = self.store.phrase(user_id, value)
-        if item is None:
+        phrase_id, separator, slot = value.partition(":")
+        index = int(slot) if slot.isdigit() else 0
+        item = self.store.phrase(user_id, phrase_id)
+        if item is None or index >= len(item.segments):
             await message.reply_text("Эта фраза больше не доступна. Пришли её заново.")
             return
-        if action in ("practice", "card") and not self._has_full_access(user_id):
-            await self._locked_feature(message, action)
+        if action in ("practice", "card", "listen") and not self._has_full_access(user_id):
+            await self._locked_feature(message, "card" if action == "card" else "practice")
             return
         if action == "words":
-            parts = item.phrase.parts
-            if not parts:
-                parts = await self.services.words(item.phrase)
-                if parts:
-                    self.store.set_parts(item.id, parts)
-            lines = "\n".join(f"{part.reading} — {part.meaning}" for part in parts)
-            await message.reply_text(lines[:2000] if lines else "Для этой фразы пока нет разбора по словам.")
+            for position, step in enumerate(item.segments):
+                parts = step.parts
+                if not parts:
+                    async with progress(message, "Сейчас разберу по кусочкам. Тут всё не так страшно."):
+                        parts = await self.services.words(step)
+                    if parts:
+                        self.store.set_parts(item, position, parts)
+                lines = "\n".join(f"{display_pronunciation(part.reading)} · {part.meaning}" for part in parts)
+                title = f"{position + 1}. {step.ru}\n\n" if item.steps else ""
+                await message.reply_text(title + (lines[:2000] if lines else "Для этой реплики пока нет разбора."))
         elif action == "practice":
+            if item.steps and not separator:
+                options = [[_button(f"{position + 1} · {step.ru[:28]}", f"practice:{item.id}:{position}")]
+                           for position, step in enumerate(item.segments)]
+                await message.reply_text(
+                    "<b>Всё сразу не тараторим.</b>\nВыбери реплику. Пройдём её отдельно.",
+                    parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(options),
+                )
+                self.store.clear_practice(user_id)
+                return
+            step = item.segments[index]
+            position = f" · {index + 1}/{len(item.segments)}" if item.steps else ""
             await message.reply_text(
-                f"🎙 <b>Твоя очередь</b>\n{escape(item.phrase.phonetic)}\n\n"
-                "Запиши эту фразу по-тайски. Я проверю тоны в следующем голосовом.\n"
-                "Отменить: /cancel",
+                f"🎙 <b>Твоя очередь{position}</b>\n"
+                f"<b>{escape(step.ru)}</b>\n{escape(reading(step))}\n\n"
+                "Сначала послушай меня. Потом повтори эту реплику. Не гони, тон важнее скорости.\n\n"
+                "Выйти из репетиции: /cancel",
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[_button("Эталон ▶", f"listen:{item.id}:{index}")]]),
             )
-            self.store.arm_practice(user_id, item.id)
+            self.store.arm_practice(user_id, f"{item.id}:{index}")
+        elif action == "listen":
+            step = item.segments[index]
+            async with progress(message, "Сейчас покажу, как звучит эта реплика…"):
+                audio = await self.services.speak(step.thai)
+                await message.reply_voice(InputFile(audio, filename="taika.mp3"), caption=step.ru)
         elif action == "card":
-            await self._send_card(message, item.phrase)
+            await self._send_card(message, item.segments)
 
 
 def register(application: Application, bot: TaikaBot) -> None:
@@ -390,7 +401,10 @@ def register(application: Application, bot: TaikaBot) -> None:
     application.add_handler(MessageHandler(private & ~filters.COMMAND & (filters.TEXT | filters.VOICE), bot.input))
     application.add_handler(MessageHandler(private, bot.unsupported))
     application.add_handler(CallbackQueryHandler(
-        bot.callback, pattern=re.compile(r"^(?:(?:replay|words|practice|card):[0-9a-f]{32}|style:(?:female|male)|plan)\Z")
+        bot.callback, pattern=re.compile(
+            r"^(?:(?:replay|words|card):[0-9a-f]{32}|practice:[0-9a-f]{32}(?::[0-3])?|"
+            r"listen:[0-9a-f]{32}:[0-3]|style:(?:female|male)|plan)\Z"
+        )
     ))
     application.add_error_handler(on_error)
 

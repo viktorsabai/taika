@@ -26,10 +26,6 @@ class Phrase:
     phonetic: str
     parts: tuple[Part, ...] = ()
 
-    @property
-    def caption(self) -> str:
-        return f"{self.ru}\n\n{self.thai}\n{self.phonetic}"
-
 
 def parse_parts(raw: object) -> tuple[Part, ...]:
     if not isinstance(raw, list):

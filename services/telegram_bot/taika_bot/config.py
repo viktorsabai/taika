@@ -2,6 +2,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+ASSETS = Path(__file__).with_name("assets")
+
 
 @dataclass(frozen=True)
 class Config:
@@ -13,7 +15,8 @@ class Config:
     owner_user_id: int | None = None
     pilot_user_ids: frozenset[int] = frozenset()
     asr_model: str = "gpt-4o-mini-transcribe"
-    latin_font: str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    latin_font: str = "Inter-Regular"
+    reading_font: str = "Inter-SemiBold"
     thai_font: str = "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"
 
     @classmethod
@@ -56,5 +59,6 @@ class Config:
             pilot_user_ids=pilot_ids,
             asr_model=os.getenv("TAIKA_ASR_MODEL", cls.asr_model),
             latin_font=os.getenv("TAIKA_LATIN_FONT", cls.latin_font),
+            reading_font=os.getenv("TAIKA_READING_FONT", cls.reading_font),
             thai_font=os.getenv("TAIKA_THAI_FONT", cls.thai_font),
         )

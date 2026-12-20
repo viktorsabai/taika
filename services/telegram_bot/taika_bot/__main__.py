@@ -18,7 +18,7 @@ def main() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     try:
         config = Config.from_env()
-        check_fonts(config.latin_font, config.thai_font)
+        check_fonts(config.latin_font, config.thai_font, config.reading_font)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 
