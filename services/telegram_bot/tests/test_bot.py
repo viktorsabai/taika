@@ -19,7 +19,7 @@ from taika_bot.api import Part, Phrase, Services
 from taika_bot.bot import APP_STORE_URL, BUILDING, LISTENING, START_TITLE, TaikaBot, register
 from taika_bot.card import PINK_MILK, pink_milk_gradient, render_card
 from taika_bot.config import Config
-from taika_bot.dialogue import DIALOGUE_TTL, DIALOGUE_TURNS, OPENING
+from taika_bot.dialogue import DIALOGUE_TTL, DIALOGUE_TURNS, OPENING, OPENINGS
 from taika_bot.presentation import (
     NO_TONE, WORD_GAP, display_pronunciation, display_russian, reading, request_steps, spaced_thai, tone_feedback,
     word_breakdown,
@@ -91,6 +91,7 @@ class TelegramStub(BaseRequest):
 
 class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch("taika_bot.dialogue.choice", side_effect=lambda candidates: candidates[0]))
         self.temp = tempfile.TemporaryDirectory()
         self.db = Path(self.temp.name) / "taika.db"
         self.config = Config("123:dummy", "mock-key", db_path=self.db, daily_limit=1,
@@ -424,6 +425,61 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests("/v1/chat/completions")), 2)
         self.assertEqual(len(self.requests("/smart_speaker")), 2)
         self.assertEqual(self.store.used(ACCOUNT, bangkok_day()), 0)
+
+    async def test_new_dialogue_changes_opening_but_resume_and_context_keep_the_selected_one(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        first = self.store.dialogue(ACCOUNT)
+        self.assertEqual(first.opening_thai, OPENINGS[0].thai)
+        await self.text("/dialog_end")
+        self.store.close()
+        self.bot.store = self.store = Store(self.db)
+
+        await self.text("/dialog")
+        second = self.store.dialogue(ACCOUNT)
+        self.assertEqual(second.latest, OPENINGS[1])
+        self.assertEqual(json.loads(self.requests("/tts")[-1].content)["text_th"], second.latest.thai)
+        await self.click(self.actions()[0], from_voice=True)
+        self.assertIn(second.latest.ru, self.calls("editMessageCaption")[-1]["caption"])
+        await self.text("/dialog")
+        self.assertEqual(len(self.calls("sendVoice")), 2)
+        self.assertEqual(self.store.dialogue(ACCOUNT), second)
+
+        self.thai_asr_text = "กินแล้วครับ"
+        await self.voice()
+        self.store.close()
+        self.bot.store = self.store = Store(self.db)
+        await self.voice()
+        self.assertIn(second.latest.thai.encode(), self.requests("/v1/audio/transcriptions")[0].content)
+        prompt = json.loads(self.requests("/v1/chat/completions")[-1].content)["messages"]
+        self.assertEqual(prompt[1], {"role": "assistant", "content": second.latest.thai})
+        self.assertEqual(prompt[3], {"role": "assistant", "content": DIALOGUE_REPLY})
+
+    async def test_failed_opening_delivery_does_not_replace_the_last_opening(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        await self.text("/cancel")
+        self.tts_fails = True
+        await self.text("/dialog")
+        self.assertIsNone(self.store.dialogue(ACCOUNT))
+        self.assertEqual(self.store.last_dialogue_opening(ACCOUNT), OPENING.thai)
+        self.tts_fails = False
+        await self.text("/dialog")
+        self.assertEqual(self.store.dialogue(ACCOUNT).latest, OPENINGS[1])
+
+    async def test_existing_dialogue_payload_without_an_opening_keeps_its_context(self):
+        self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
+        await self.text("/dialog")
+        await self.voice()
+        with self.store.db:
+            row = self.store.db.execute("SELECT payload FROM dialogues WHERE user_id = ?", (ACCOUNT,)).fetchone()
+            payload = json.loads(row["payload"])
+            del payload["opening_thai"]
+            self.store.db.execute("UPDATE dialogues SET payload = ? WHERE user_id = ?", (json.dumps(payload), ACCOUNT))
+        self.assertEqual(self.store.dialogue(ACCOUNT).latest.thai, DIALOGUE_REPLY)
+        await self.voice()
+        prompt = json.loads(self.requests("/v1/chat/completions")[-1].content)["messages"]
+        self.assertEqual(prompt[1], {"role": "assistant", "content": OPENING.thai})
 
     async def open_beach_dialogue(self):
         self.bot.config = replace(self.config, owner_user_id=ACCOUNT)
