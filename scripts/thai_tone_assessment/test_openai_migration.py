@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import csv
 import json
 import subprocess
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 import api
 import realtime_tts
@@ -150,6 +151,22 @@ class BackendProviderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(legacy["temperature"], 0.3)
             self.assertNotIn("reasoning_effort", legacy)
 
+    async def test_staging_gate_blocks_billing_without_changing_production_contract(self):
+        async def route(method, path, headers=()):
+            request = Request({"type": "http", "method": method, "path": path, "headers": headers})
+            return await api.require_staging_token(request, downstream)
+
+        downstream = AsyncMock(return_value=object())
+        with patch.object(api, "_STAGING_TOKEN", "staging-only"):
+            self.assertEqual((await route("POST", "/tts")).status_code, 401)
+            self.assertEqual((await route("POST", "/smart_speaker")).status_code, 401)
+            downstream.assert_not_called()
+            self.assertIs(await route("GET", "/health"), downstream.return_value)
+            self.assertIs(await route("POST", "/tts", [(b"authorization", b"Bearer staging-only")]),
+                          downstream.return_value)
+        with patch.object(api, "_STAGING_TOKEN", ""):
+            self.assertIs(await route("POST", "/tts"), downstream.return_value)
+
 
 class VoiceMigrationQaTest(unittest.TestCase):
     def test_selected_corpus_has_24_distinct_audio_references(self):
@@ -162,7 +179,9 @@ class VoiceMigrationQaTest(unittest.TestCase):
 
     def test_ab_report_keeps_paired_audio_and_does_not_count_a_warm_cache(self):
         class FakeAPI:
-            requests = []
+            def __init__(self):
+                self.requests = []
+                self.transcribed = {}
 
             def get(self, url, **_kwargs):
                 response = api.requests.Response()
@@ -171,22 +190,29 @@ class VoiceMigrationQaTest(unittest.TestCase):
                 return response
 
             def post(self, url, **kwargs):
+                response = api.requests.Response()
+                response.status_code = 200
                 if url == qa.ASR_URL:
                     self.assert_independent_input(kwargs)
-                    response = api.requests.Response()
-                    response.status_code = 200
+                    file, audio, _ = kwargs["files"]["file"]
+                    self.transcribed[file] = audio.read()
                     transcript = "ไป ไหนคะ?" if kwargs["files"]["file"][0] == "01-before.mp3" else "ไปไหน"
                     response._content = json.dumps({"text": transcript}).encode()
                     return response
+                if url == qa.GOOGLE_TTS_URL:
+                    assert kwargs["headers"] == {"Authorization": "Bearer google-qa", "x-goog-user-project": "qa"}
+                    assert kwargs["json"] == {"input": {"text": THAI},
+                                              "voice": {"languageCode": "th-TH", "name": qa.GOOGLE_TTS_VOICE},
+                                              "audioConfig": {"audioEncoding": "MP3"}}
+                    response._content = json.dumps({"audioContent": base64.b64encode(b"chirp-mp3").decode()}).encode()
+                    return response
+                assert kwargs["headers"] == {"Authorization": "Bearer taika-qa"}
                 self.requests.append((url, kwargs["json"]))
-                response = api.requests.Response()
-                response.status_code = 200
                 response.headers = {"Content-Type": "audio/mpeg", "X-TTS-Cache": "hit" if "before" in url else "miss"}
                 response._content = b"mp3"
                 return response
 
             def assert_independent_input(self, request):
-                assert request["files"]["file"][1].read() == b"mp3"
                 assert request["data"] == {"model": "gpt-transcribe", "languages[]": "th"}
                 assert request["headers"]["Authorization"] == "Bearer test-key"
 
@@ -195,13 +221,21 @@ class VoiceMigrationQaTest(unittest.TestCase):
             http = FakeAPI()
             urls = {side: f"http://{side}" for side in qa.SIDES}
             report = qa.run(http, urls, [{"ru": "<тест>", "thai": THAI, "phonetic": "пай→ най↗ кха↑",
-                                         "reference": "пай→ най↗ кха↑"}], out, "speech", asr_key="test-key")
+                                         "reference": "пай→ най↗ кха↑"}], out, "speech",
+                            asr_key="test-key", staging_token="taika-qa", google=("qa", "google-qa"))
             self.assertEqual(len(report["failures"]), 1)
             self.assertEqual(report["speech"][0]["before"]["audio_asr"]["status"], "match")
             self.assertEqual(report["speech"][0]["after"]["audio_asr"]["status"], "review")
+            self.assertEqual(report["speech"][0]["reserve"]["audio_asr"]["status"], "review")
+            self.assertEqual(http.transcribed, {"01-before.mp3": b"mp3", "01-after.mp3": b"mp3",
+                                                "01-reserve.mp3": b"chirp-mp3"})
             self.assertEqual([body for _, body in http.requests], [{"text_th": THAI, "voice": "nova"}] * 2)
             self.assertEqual((out / "01-after.mp3").read_bytes(), b"mp3")
             page = (out / "review.html").read_text(encoding="utf-8")
             self.assertIn("&lt;тест&gt;", page)
             self.assertIn("01-before.mp3", page)
-            self.assertIn(THAI, (out / "listening.csv").read_text(encoding="utf-8-sig"))
+            self.assertIn("01-reserve.mp3", page)
+            with (out / "listening.csv").open(encoding="utf-8-sig", newline="") as file:
+                headings, grades = csv.reader(file)
+            self.assertEqual(grades, ["1", THAI, "", "", "", ""])
+            self.assertIn("ได้ยินความต่างแต่ยอมรับได้", headings[4])

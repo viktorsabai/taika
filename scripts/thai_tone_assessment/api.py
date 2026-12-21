@@ -21,11 +21,13 @@ from pathlib import Path
 import json
 import os
 import re
+from secrets import compare_digest
 from typing import Any
 
 import requests
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -52,6 +54,20 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+_STAGING_TOKEN = os.getenv("TAIKA_STAGING_TOKEN", "").strip()
+
+
+@app.middleware("http")
+async def require_staging_token(request: Request, call_next):
+    # Railway probes /health without credentials. Keep all other routes,
+    # including billable endpoints, private on a QA deployment.
+    if _STAGING_TOKEN and not (request.url.path == "/health" and request.method == "GET"):
+        expected = f"Bearer {_STAGING_TOKEN}".encode()
+        if not compare_digest(request.headers.get("Authorization", "").encode(), expected):
+            return JSONResponse(status_code=401, content={"detail": "staging credentials required"})
+    return await call_next(request)
+
 
 # 16 kHz mono WAV for pitch tracker
 TARGET_SR = 16000
@@ -1208,7 +1224,9 @@ except Exception as e:  # noqa: BLE001
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
 OPENAI_MODEL = os.getenv("TAIKA_SMART_MODEL", "").strip() or "gpt-6-luna"
 OPENAI_TRANSLATE_MODEL = os.getenv("TAIKA_TRANSLATE_MODEL", "").strip() or "gpt-6-luna"
-OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "").strip() or realtime_tts.DEFAULT_MODEL
+# Released iOS clients keep the existing voice until the shared service is
+# explicitly switched. The Telegram pilot can opt in via a separate service.
+OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "").strip() or "tts-1"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
 
