@@ -170,23 +170,38 @@ class VoiceMigrationQaTest(unittest.TestCase):
                 response._content = json.dumps({"tts_model": url}).encode()
                 return response
 
-            def post(self, url, *, json, **_kwargs):
-                self.requests.append((url, json))
+            def post(self, url, **kwargs):
+                if url == qa.ASR_URL:
+                    self.assert_independent_input(kwargs)
+                    response = api.requests.Response()
+                    response.status_code = 200
+                    transcript = "ไป ไหนคะ?" if kwargs["files"]["file"][0] == "01-before.mp3" else "ไปไหน"
+                    response._content = json.dumps({"text": transcript}).encode()
+                    return response
+                self.requests.append((url, kwargs["json"]))
                 response = api.requests.Response()
                 response.status_code = 200
                 response.headers = {"Content-Type": "audio/mpeg", "X-TTS-Cache": "hit" if "before" in url else "miss"}
                 response._content = b"mp3"
                 return response
 
+            def assert_independent_input(self, request):
+                assert request["files"]["file"][1].read() == b"mp3"
+                assert request["data"] == {"model": "gpt-transcribe", "languages[]": "th"}
+                assert request["headers"]["Authorization"] == "Bearer test-key"
+
         with tempfile.TemporaryDirectory() as temp, patch.object(qa, "_audio_seconds", return_value=2.5):
             out = Path(temp) / "ab"
             http = FakeAPI()
             urls = {side: f"http://{side}" for side in qa.SIDES}
             report = qa.run(http, urls, [{"ru": "<тест>", "thai": THAI, "phonetic": "пай→ най↗ кха↑",
-                                         "reference": "пай→ най↗ кха↑"}], out, "speech")
+                                         "reference": "пай→ най↗ кха↑"}], out, "speech", asr_key="test-key")
             self.assertEqual(len(report["failures"]), 1)
+            self.assertEqual(report["speech"][0]["before"]["audio_asr"]["status"], "match")
+            self.assertEqual(report["speech"][0]["after"]["audio_asr"]["status"], "review")
             self.assertEqual([body for _, body in http.requests], [{"text_th": THAI, "voice": "nova"}] * 2)
             self.assertEqual((out / "01-after.mp3").read_bytes(), b"mp3")
             page = (out / "review.html").read_text(encoding="utf-8")
             self.assertIn("&lt;тест&gt;", page)
             self.assertIn("01-before.mp3", page)
+            self.assertIn(THAI, (out / "listening.csv").read_text(encoding="utf-8-sig"))

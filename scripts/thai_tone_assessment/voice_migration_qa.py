@@ -1,9 +1,12 @@
 """Cold before/after quality gate for a pair of disposable Taika API instances."""
 
 import argparse
+import csv
 import json
+import os
 import subprocess
 import time
+import unicodedata
 from html import escape
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -31,6 +34,7 @@ LIVE = (
     ("male", "Не закрывайте заказ: за мной зайдут ещё трое."),
 )
 SIDES = ("before", "after")
+ASR_URL = "https://api.openai.com/v1/audio/transcriptions"
 
 
 def voice_cases(steps_file: Path) -> list[dict]:
@@ -83,6 +87,31 @@ def _speech(http: requests.Session, base: str, thai: str, out: Path) -> dict:
     return row
 
 
+def _spoken_key(text: str) -> str:
+    # Treat spacing and sentence punctuation as formatting, but not Thai tone
+    # marks, repetition marks, or separators inside numbers.
+    text = unicodedata.normalize("NFC", text).strip().rstrip(".!?…")
+    return "".join(ch for ch in text if not ch.isspace())
+
+
+def _transcribe_mp3(http: requests.Session, path: Path, thai: str, key: str) -> dict:
+    try:
+        with path.open("rb") as audio:
+            response = http.post(
+                ASR_URL, headers={"Authorization": f"Bearer {key}"},
+                files={"file": (path.name, audio, "audio/mpeg")},
+                data={"model": "gpt-transcribe", "languages[]": "th"}, timeout=30,
+            )
+        response.raise_for_status()
+        transcript = response.json().get("text")
+        if not isinstance(transcript, str):
+            return {"status": "error", "reason": "missing transcript"}
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        return {"status": "error", "reason": type(exc).__name__}
+    return {"status": "match" if _spoken_key(transcript) == _spoken_key(thai) else "review",
+            "text": transcript}
+
+
 def _translation(http: requests.Session, base: str, ru: str, style: str) -> dict:
     start = time.monotonic()
     try:
@@ -103,9 +132,11 @@ def render_review(report: dict) -> str:
     def audio(row: dict) -> str:
         if not row.get("file"):
             return text(row)
+        asr = row.get("audio_asr", {})
         return (f'<audio controls preload="none" src="{text(row["file"])}"></audio>'
                 f'<br>{text(row["seconds"])} с запрос · {text(row["audio_seconds"])} с аудио'
-                f' · cache: {text(row["cache"])}')
+                f' · cache: {text(row["cache"])}'
+                f'<br>Проверка MP3: {text(asr.get("status", "не пройдена"))} {text(asr.get("text", ""))}')
 
     def translation(row: dict) -> str:
         if not row.get("result"):
@@ -122,6 +153,14 @@ def render_review(report: dict) -> str:
         '<p>Здесь сравнивается один и тот же тайский текст. Проверьте тоны на слух, слова, '
         'частицу, паузы и естественность. Чтение по движку — подсказка для сверки, '
         'не замена проверке на слух. Старый голос и исходное чтение тоже могут ошибаться.</p>',
+        '<p lang="th">ฟังเสียงทั้งสองแล้วเทียบกับข้อความภาษาไทย กรุณาให้คะแนน'
+        'แต่ละเสียง: ปกติ / ฟังแปลก / ผิด ถ้าผิด โปรดระบุคำที่ออกเสียงผิด '
+        'วรรณยุกต์ผิด คำที่หายไปหรือเพิ่มมา หรือจุดที่เว้นจังหวะแปลก</p>',
+        ('<p><a href="listening.csv" download>Лист оценок / แบบประเมิน (CSV)</a>. '
+        'У нового голоса должно быть 0 ошибок тона и ни одного добавленного или пропущенного слова. '
+        'Оценку «странно» нужно разобрать до выпуска. '
+        'Расхождение автоматической расшифровки — повод переслушать, а не приговор.</p>')
+        if report["speech"] else "",
         '<table><tr><th>Фраза / чтение</th><th>До</th><th>После</th></tr>',
     ]
     for row in report["speech"]:
@@ -142,7 +181,8 @@ def render_review(report: dict) -> str:
     return "\n".join(html)
 
 
-def run(http: requests.Session, urls: dict[str, str], cases: list[dict], out: Path, phase: str) -> dict:
+def run(http: requests.Session, urls: dict[str, str], cases: list[dict], out: Path, phase: str,
+        *, asr_key: str = "") -> dict:
     health = {}
     for side in SIDES:
         response = http.get(f"{urls[side]}/health", timeout=10)
@@ -162,6 +202,10 @@ def run(http: requests.Session, urls: dict[str, str], cases: list[dict], out: Pa
                     report["failures"].append(f"speech {index} {side}: missing audio or not a cold cache miss")
                 elif result["seconds"] >= 20:
                     report["failures"].append(f"speech {index} {side}: beyond iOS timeout")
+                if result.get("file") and asr_key:
+                    asr = result["audio_asr"] = _transcribe_mp3(http, out / result["file"], case["thai"], asr_key)
+                    if asr["status"] == "error":
+                        report["failures"].append(f"speech {index} {side}: independent ASR unavailable")
             report["speech"].append(row)
     if phase in ("all", "translation"):
         corpus = [("female" if index % 2 == 0 else "male", case["ru"])
@@ -175,6 +219,12 @@ def run(http: requests.Session, urls: dict[str, str], cases: list[dict], out: Pa
             row["changed"] = [field for field in ("thai", "phonetic", "parts") if
                               row["before"].get("result", {}).get(field) != row["after"].get("result", {}).get(field)]
             report["translations"].append(row)
+    if report["speech"]:
+        with (out / "listening.csv").open("w", encoding="utf-8-sig", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(("id", "thai", "before (ปกติ / ฟังแปลก / ผิด)",
+                             "after (ปกติ / ฟังแปลก / ผิด)", "word / tone / pause notes"))
+            writer.writerows((row["id"], row["thai"], "", "", "") for row in report["speech"])
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "review.html").write_text(render_review(report), encoding="utf-8")
     return report
@@ -195,9 +245,15 @@ def main() -> int:
             parser.error("Use an isolated API, not taika-production.")
     if len(set(urls.values())) != 2 or not args.live:
         parser.error("Supply two different test endpoints, and pass --live to run billable API calls.")
+    asr_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if args.phase != "translation" and not asr_key:
+        parser.error("Set OPENAI_API_KEY for the independent transcription of generated MP3s.")
     with requests.Session() as http:
-        report = run(http, urls, voice_cases(args.steps), args.out, args.phase)
-    print(f"{args.out / 'review.html'} · {len(report['failures'])} automatic failures; listening review still required")
+        report = run(http, urls, voice_cases(args.steps), args.out, args.phase, asr_key=asr_key)
+    discrepancies = sum(row[side].get("audio_asr", {}).get("status") == "review"
+                        for row in report["speech"] for side in SIDES)
+    print(f"{args.out / 'review.html'} · {len(report['failures'])} automatic failures; "
+          f"{discrepancies} transcript discrepancies; human review required")
     return bool(report["failures"])
 
 
