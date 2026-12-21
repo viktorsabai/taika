@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ASSETS = Path(__file__).with_name("assets")
 
@@ -19,6 +20,8 @@ class Config:
     latin_font: str = "Inter-Regular"
     reading_font: str = "Inter-SemiBold"
     thai_font: str = "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"
+    tts_base: str = ""
+    tts_token: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -50,10 +53,20 @@ class Config:
         except ValueError:
             raise ValueError("TAIKA_OWNER_USER_ID must be a positive Telegram user ID") from None
 
+        api_base = os.getenv("TAIKA_API_BASE_URL", cls.api_base).rstrip("/")
+        tts_base = os.getenv("TAIKA_TTS_BASE_URL", "").strip().rstrip("/")
+        tts_token = os.getenv("TAIKA_STAGING_TOKEN", "").strip()
+        if tts_base or tts_token:
+            target = urlsplit(tts_base)
+            if (not tts_token or target.scheme != "https" or not target.hostname
+                    or target.hostname in {urlsplit(api_base).hostname, urlsplit(cls.api_base).hostname}
+                    or target.username is not None or target.query or target.fragment or target.path):
+                raise ValueError("Set TAIKA_TTS_BASE_URL to a separate HTTPS origin and set TAIKA_STAGING_TOKEN")
+
         return cls(
             bot_token=token,
             openai_key=key,
-            api_base=os.getenv("TAIKA_API_BASE_URL", cls.api_base).rstrip("/"),
+            api_base=api_base,
             db_path=Path(os.getenv("TAIKA_DB_PATH", str(cls.db_path))),
             daily_limit=limit,
             owner_user_id=owner_id,
@@ -63,4 +76,6 @@ class Config:
             latin_font=os.getenv("TAIKA_LATIN_FONT", cls.latin_font),
             reading_font=os.getenv("TAIKA_READING_FONT", cls.reading_font),
             thai_font=os.getenv("TAIKA_THAI_FONT", cls.thai_font),
+            tts_base=tts_base,
+            tts_token=tts_token,
         )

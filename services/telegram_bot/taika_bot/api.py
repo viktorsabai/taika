@@ -64,6 +64,7 @@ class Services:
     def __init__(
         self, client: httpx.AsyncClient, api_base: str, openai_key: str, asr_model: str,
         *, dialogue_model: str, prepare_audio: Callable[[bytes], Awaitable[bytes]] | None = None,
+        tts_base: str = "", tts_token: str = "",
     ):
         self.client = client
         self.api_base = api_base
@@ -71,6 +72,8 @@ class Services:
         self.asr_model = asr_model
         self.dialogue_model = dialogue_model
         self.prepare_audio = prepare_audio
+        self.tts_base = tts_base or api_base
+        self._tts_headers = {"Authorization": f"Bearer {tts_token}"} if tts_base and tts_token else {}
 
     async def _post(self, step: str, url: str, *, audio: bool = False, **kwargs):
         try:
@@ -105,7 +108,10 @@ class Services:
         return parse_parts(data.get("parts"))
 
     async def speak(self, thai: str) -> bytes:
-        audio = await self._post("tts", f"{self.api_base}/tts", audio=True, json={"text_th": thai})
+        audio = await self._post(
+            "tts", f"{self.tts_base}/tts", audio=True, json={"text_th": thai},
+            headers=self._tts_headers, follow_redirects=False,
+        )
         return await self.prepare_audio(audio) if self.prepare_audio else audio
 
     async def transcribe(self, ogg: bytes, *, language: str = "ru", prompt: str | None = None) -> str:

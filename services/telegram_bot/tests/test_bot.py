@@ -15,7 +15,7 @@ from telegram import Update
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
-from taika_bot.api import Part, Phrase, Services
+from taika_bot.api import Part, Phrase, ServiceError, Services
 from taika_bot.bot import APP_STORE_URL, BUILDING, LISTENING, START_TITLE, TaikaBot, register
 from taika_bot.card import PINK_MILK, pink_milk_gradient, render_card
 from taika_bot.config import Config
@@ -763,7 +763,59 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests("/assess")), 1)
 
 
+class PilotVoiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_speech_uses_pilot_host_and_token(self):
+        requests = []
+
+        def backend(request):
+            requests.append(request)
+            if request.url.path == "/tts":
+                return httpx.Response(200, content=MP3, headers={"Content-Type": "audio/mpeg"})
+            return httpx.Response(200, json={"thai": TH, "phonetic": READING})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client:
+            services = Services(client, Config.api_base, "key", Config.asr_model, dialogue_model=Config.dialogue_model,
+                                tts_base="https://pilot.example", tts_token="pilot-key")
+            self.assertEqual(await services.speak(TH), MP3)
+            self.assertEqual((await services.translate(RU, "female")).thai, TH)
+        speech, translate = requests
+        self.assertEqual(str(speech.url), "https://pilot.example/tts")
+        self.assertEqual(speech.headers["Authorization"], "Bearer pilot-key")
+        self.assertEqual(str(translate.url), f"{Config.api_base}/smart_speaker")
+        self.assertNotIn("Authorization", translate.headers)
+
+    async def test_no_redirect_or_implicit_production_fallback(self):
+        def backend(request):
+            self.assertEqual(str(request.url), "https://pilot.example/tts")
+            return httpx.Response(307, headers={"location": f"{Config.api_base}/tts"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend), follow_redirects=True) as client:
+            services = Services(client, Config.api_base, "key", Config.asr_model, dialogue_model=Config.dialogue_model,
+                                tts_base="https://pilot.example", tts_token="pilot-key")
+            with self.assertRaises(ServiceError):
+                await services.speak(TH)
+
+
 class UnitTest(unittest.TestCase):
+    def test_pilot_voice_config_requires_isolated_https_origin_and_token(self):
+        env = {"TELEGRAM_BOT_TOKEN": "123:dummy", "OPENAI_API_KEY": "mock-key"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(Config.from_env().tts_base, "")
+        for origin, token in (
+            ("https://pilot.example", ""), ("", "pilot-key"), ("http://pilot.example", "pilot-key"),
+            (Config.api_base, "pilot-key"), ("https://user@pilot.example", "pilot-key"),
+        ):
+            with self.subTest(origin=origin), patch.dict(
+                "os.environ", env | {"TAIKA_TTS_BASE_URL": origin, "TAIKA_STAGING_TOKEN": token}, clear=True
+            ), self.assertRaisesRegex(ValueError, "TAIKA_TTS_BASE_URL"):
+                Config.from_env()
+        with patch.dict("os.environ", env | {
+            "TAIKA_TTS_BASE_URL": "https://pilot.example/", "TAIKA_STAGING_TOKEN": "pilot-key",
+        }, clear=True):
+            config = Config.from_env()
+            self.assertEqual(config.tts_base, "https://pilot.example")
+            self.assertNotIn("pilot-key", repr(config))
+
     def test_owner_id_is_loaded_from_environment_and_validated(self):
         env = {"TELEGRAM_BOT_TOKEN": "123:dummy", "OPENAI_API_KEY": "mock-key", "TAIKA_OWNER_USER_ID": "42"}
         with patch.dict("os.environ", env, clear=True):
