@@ -21,16 +21,19 @@ from pathlib import Path
 import json
 import os
 import re
+from secrets import compare_digest
 from typing import Any
 
 import requests
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import speaker_quality  # noqa: E402
+import realtime_tts  # noqa: E402
 
 app = FastAPI(title="Thai Tone Assessment", version="0.1.0")
 
@@ -51,6 +54,20 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+_STAGING_TOKEN = os.getenv("TAIKA_STAGING_TOKEN", "").strip()
+
+
+@app.middleware("http")
+async def require_staging_token(request: Request, call_next):
+    # Railway probes /health without credentials. Keep all other routes,
+    # including billable endpoints, private on a QA deployment.
+    if _STAGING_TOKEN and not (request.url.path == "/health" and request.method == "GET"):
+        expected = f"Bearer {_STAGING_TOKEN}".encode()
+        if not compare_digest(request.headers.get("Authorization", "").encode(), expected):
+            return JSONResponse(status_code=401, content={"detail": "staging credentials required"})
+    return await call_next(request)
+
 
 # 16 kHz mono WAV for pitch tracker
 TARGET_SR = 16000
@@ -1205,8 +1222,11 @@ except Exception as e:  # noqa: BLE001
     print(f"[gift] db init skipped: {e}", file=sys.stderr, flush=True)
 
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
-OPENAI_MODEL = (os.getenv("TAIKA_SMART_MODEL") or "gpt-4o-mini").strip()
-OPENAI_TRANSLATE_MODEL = (os.getenv("TAIKA_TRANSLATE_MODEL") or "gpt-4o").strip()
+OPENAI_MODEL = os.getenv("TAIKA_SMART_MODEL", "").strip() or "gpt-6-luna"
+OPENAI_TRANSLATE_MODEL = os.getenv("TAIKA_TRANSLATE_MODEL", "").strip() or "gpt-6-luna"
+# Released iOS clients keep the existing voice until the shared service is
+# explicitly switched. The Telegram pilot can opt in via a separate service.
+OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "").strip() or "tts-1"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
 
@@ -1226,14 +1246,18 @@ def _openai_chat_json(
     """
     if not OPENAI_API_KEY:
         return None
+    active_model = model or OPENAI_MODEL
     body: dict[str, Any] = {
-        "model": (model or OPENAI_MODEL),
+        "model": active_model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "temperature": temperature,
     }
+    if active_model.startswith("gpt-6"):
+        body["reasoning_effort"] = "none"
+    else:
+        body["temperature"] = temperature
     formats: list[dict[str, Any]] = []
     if schema:
         formats.append({"type": "json_schema", "json_schema": schema})
@@ -2487,39 +2511,12 @@ def _llm_phrase_parts(ru: str, thai: str, phonetic: str) -> list[dict[str, str]]
         f"{chunk_hint}"
         "Return parts only — one gloss per required p."
     )
-    try:
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENAI_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENAI_MODEL,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "temperature": 0.3,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=15,
-        )
-    except Exception as e:
-        print(f"[smart_speaker] parts request failed: {e}", file=sys.stderr, flush=True)
+    data = _openai_chat_json(system=system, user=user, temperature=0.3, timeout=15, tag="smart_speaker.parts")
+    if data is None:
         return None
-    if resp.status_code >= 300:
-        return None
-    try:
-        content = resp.json()["choices"][0]["message"]["content"]
-        data = json.loads(content)
-        return _align_parts_to_phonetic(
-            _normalize_parts(data.get("parts") if isinstance(data.get("parts"), list) else []),
-            ph,
-        )
-    except Exception as e:
-        print(f"[smart_speaker] parts parse error: {e}", file=sys.stderr, flush=True)
-        return None
+    return _align_parts_to_phonetic(
+        _normalize_parts(data.get("parts") if isinstance(data.get("parts"), list) else []), ph,
+    )
 
 
 def _llm_phonetic_from_thai_script(thai: str) -> str | None:
@@ -2549,37 +2546,10 @@ def _llm_phonetic_from_thai_script(thai: str) -> str | None:
         "Example: Thai 'ไม่เผ็ด' → 'май↘-пхет↓'."
     )
     user = f"Thai sentence:\n{t}"
-    try:
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENAI_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENAI_MODEL,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "temperature": 0.25,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=18,
-        )
-    except Exception as e:
-        print(f"[smart_speaker] phonetic-from-thai request failed: {e}", file=sys.stderr, flush=True)
-        return None
-    if resp.status_code >= 300:
-        return None
-    try:
-        content = resp.json()["choices"][0]["message"]["content"]
-        data = json.loads(content)
-        phon = str(data.get("phonetic", "")).strip()
-        if phon and not _has_thai_script(phon):
-            return phon
-    except Exception:
-        return None
+    data = _openai_chat_json(system=system, user=user, temperature=0.25, timeout=18, tag="smart_speaker.phonetic")
+    phon = str((data or {}).get("phonetic", "")).strip()
+    if phon and not _has_thai_script(phon):
+        return phon
     return None
 
 
@@ -2598,39 +2568,11 @@ def _llm_translate_ru_to_th_retry(original_thai: str) -> tuple[str, str] | None:
         f"Thai: {original_thai!r}\n"
         "Write Cyrillic phonetic for these Thai words only. One Thai syllable → one chunk + arrow."
     )
-    try:
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENAI_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENAI_MODEL,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "temperature": 0.2,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=15,
-        )
-    except Exception as e:
-        print(f"[smart_speaker] retry failed: {e}", file=sys.stderr, flush=True)
-        return None
-    if resp.status_code >= 300:
-        return None
-    try:
-        content = resp.json()["choices"][0]["message"]["content"]
-        data = json.loads(content)
-        phon = str(data.get("phonetic", "")).strip()
-        if phon and not _has_thai_script(phon):
-            return original_thai, phon
-        # Fallback: strip Thai from original and hope something remains
-        return None
-    except Exception:
-        return None
+    data = _openai_chat_json(system=system, user=user, temperature=0.2, timeout=15, tag="smart_speaker.retry")
+    phon = str((data or {}).get("phonetic", "")).strip()
+    if phon and not _has_thai_script(phon):
+        return original_thai, phon
+    return None
 
 
 @app.post("/smart_speaker")
@@ -2856,23 +2798,34 @@ async def thai_phonetic(req: ThaiPhoneticReq):
 
 
 class TtsReq(BaseModel):
-    """Thai (or any) text → MP3 via OpenAI TTS for Story Lab lesson videos."""
+    """Thai (or any) text → MP3 pronunciation reference."""
 
     text_th: str
     voice: str | None = "nova"
 
 
-_TTS_VOICES = frozenset(
+_LEGACY_TTS_VOICES = frozenset(
     {"alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"}
 )
-_TTS_CACHE_DIR = Path(tempfile.gettempdir()) / "taika_tts_cache"
+_REALTIME_VOICE_ALIASES = {"nova": realtime_tts.DEFAULT_VOICE, "onyx": "cedar"}
+_TTS_CACHE_DIR = Path(os.getenv("TAIKA_TTS_CACHE_DIR", "").strip() or Path(tempfile.gettempdir()) / "taika_tts_cache")
+
+
+def _legacy_tts(text: str, voice: str) -> bytes:
+    resp = requests.post(
+        "https://api.openai.com/v1/audio/speech",
+        headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+        json={"model": OPENAI_TTS_MODEL, "input": text, "voice": voice, "response_format": "mp3"},
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return resp.content
 
 
 @app.post("/tts")
 async def tts_thai(req: TtsReq):
     """
-    Story Lab / lesson Reels: Thai script → MP3 pronunciation.
-    Cached on disk by (voice, text) hash. Requires OPENAI_API_KEY.
+    Cached on disk by (model, voice, text). Responses stay audio/mpeg for all clients.
     """
     from fastapi.responses import Response
 
@@ -2884,13 +2837,20 @@ async def tts_thai(req: TtsReq):
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY not set")
 
-    voice = (req.voice or "nova").strip().lower()
-    if voice not in _TTS_VOICES:
-        voice = "nova"
+    realtime = OPENAI_TTS_MODEL.startswith("gpt-realtime")
+    default_voice = realtime_tts.DEFAULT_VOICE if realtime else "nova"
+    supported = realtime_tts.VOICES if realtime else _LEGACY_TTS_VOICES
+    voice = (req.voice or default_voice).strip().lower()
+    if realtime:
+        voice = _REALTIME_VOICE_ALIASES.get(voice, voice)
+    if voice not in supported:
+        voice = default_voice
 
     import hashlib
 
-    key = hashlib.sha256(f"{voice}\n{t}".encode("utf-8")).hexdigest()
+    # Keep already generated legacy speech available during a pre-shutdown rollback.
+    cache_key = f"{voice}\n{t}" if OPENAI_TTS_MODEL == "tts-1" else f"{OPENAI_TTS_MODEL}\n{voice}\n{t}"
+    key = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()
     _TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_path = _TTS_CACHE_DIR / f"{key}.mp3"
     if cache_path.is_file() and cache_path.stat().st_size > 0:
@@ -2901,35 +2861,27 @@ async def tts_thai(req: TtsReq):
         )
 
     try:
-        resp = requests.post(
-            "https://api.openai.com/v1/audio/speech",
-            headers={
-                "Authorization": f"Bearer {OPENAI_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": os.getenv("OPENAI_TTS_MODEL", "tts-1").strip() or "tts-1",
-                "input": t,
-                "voice": voice,
-                "response_format": "mp3",
-            },
-            timeout=60,
+        audio = (
+            await realtime_tts.synthesize(t, model=OPENAI_TTS_MODEL, voice=voice, api_key=OPENAI_API_KEY)
+            if realtime else await asyncio.to_thread(_legacy_tts, t, voice)
         )
-    except requests.RequestException as e:
-        print(f"[tts] request failed: {e}", file=sys.stderr, flush=True)
+    except (requests.RequestException, realtime_tts.SpeechError) as e:
+        reason = str(e) if isinstance(e, realtime_tts.SpeechError) else type(e).__name__
+        print(f"[tts] {OPENAI_TTS_MODEL} failed: {reason}", file=sys.stderr, flush=True)
         raise HTTPException(status_code=503, detail="tts request failed") from e
 
-    if resp.status_code != 200:
-        print(f"[tts] http {resp.status_code}: {resp.text[:200]}", file=sys.stderr, flush=True)
-        raise HTTPException(status_code=503, detail="tts generation failed")
-
-    audio = resp.content
     if not audio:
         raise HTTPException(status_code=503, detail="tts empty body")
+    pending = None
     try:
-        cache_path.write_bytes(audio)
+        with tempfile.NamedTemporaryFile(dir=_TTS_CACHE_DIR, delete=False) as out:
+            pending = Path(out.name)
+            out.write(audio)
+        pending.replace(cache_path)
     except OSError as e:
         print(f"[tts] cache write failed: {e}", file=sys.stderr, flush=True)
+        if pending:
+            pending.unlink(missing_ok=True)
 
     return Response(
         content=audio,
@@ -2996,34 +2948,7 @@ def _openai_post_coach_raw(req: SemanticCoachReq) -> dict[str, Any] | None:
         f"weak_syllables: {weak_txt}\n"
         "Explain what the user should fix for self-study."
     )
-    try:
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENAI_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENAI_MODEL,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "temperature": 0.35,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=16,
-        )
-    except Exception as e:
-        print(f"[semantic_coach] openai request failed: {e}", file=sys.stderr, flush=True)
-        return None
-    if resp.status_code >= 300:
-        return None
-    try:
-        data = json.loads(resp.json()["choices"][0]["message"]["content"])
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    return _openai_chat_json(system=system, user=user, temperature=0.35, timeout=16, tag="semantic_coach")
 
 
 def _llm_semantic_coach(req: SemanticCoachReq) -> SemanticCoachResp | None:
@@ -3069,6 +2994,7 @@ async def health():
         "openai_configured": bool(OPENAI_API_KEY),
         "model": OPENAI_MODEL,
         "translate_model": OPENAI_TRANSLATE_MODEL,
+        "tts_model": OPENAI_TTS_MODEL,
         "gift": gift,
     }
 

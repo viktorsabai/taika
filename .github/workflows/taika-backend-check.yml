@@ -1,0 +1,24 @@
+name: Taika API provider contracts
+
+on:
+  pull_request:
+    paths:
+      - "scripts/thai_tone_assessment/**"
+      - "scripts/thai_taika_phonetic.py"
+      - ".github/workflows/taika-backend-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provider-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Taika API
+        run: docker build --tag taika-api-test -f scripts/thai_tone_assessment/Dockerfile .
+      - name: Check provider payloads and MP3 output without credentials
+        run: docker run --rm --network none taika-api-test python -m unittest -v test_openai_migration
