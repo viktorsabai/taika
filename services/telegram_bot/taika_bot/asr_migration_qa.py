@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 
 from .api import Phrase, ServiceError, Services
-from .bot import VOICE_BYTES, VOICE_SECONDS
+from .bot import RUSSIAN_LIMIT, VOICE_BYTES, VOICE_SECONDS
 from .config import Config
 from .dialogue import expects_name, has_thai, looks_like_name, recognition_prompt
 
@@ -64,21 +64,21 @@ async def compare(client: httpx.AsyncClient, api_key: str, cases: list) -> dict:
             except ServiceError:
                 row["results"][model] = {"error": "transcribe"}
                 continue
+            matches = _normalized(heard) in refs
+            can_continue = len(heard) <= RUSSIAN_LIMIT and (
+                has_thai(heard) or (expects_name(question) and looks_like_name(heard))
+                if thai else any(ch.isalnum() for ch in heard)
+            )
             row["results"][model] = {
-                "heard": heard,
-                "empty": not heard,
-                "matches_reference": _normalized(heard) in refs,
-                "can_continue": (
-                    has_thai(heard) or (expects_name(question) and looks_like_name(heard))
-                    if thai else any(ch.isalnum() for ch in heard)
-                ),
+                "heard": heard, "empty": not heard, "matches_reference": matches, "can_continue": can_continue,
+                "routed_needs_review": can_continue and not matches,
             }
         rows.append(row)
     return {
         "counts": {
             model: {
                 key: sum(bool(row["results"][model].get(key)) for row in rows)
-                for key in ("error", "empty", "matches_reference", "can_continue")
+                for key in ("error", "empty", "matches_reference", "can_continue", "routed_needs_review")
             }
             for model in models
         },

@@ -32,5 +32,8 @@ class CompareTranscriptionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ไปหาดไหนบ่อยคะ".encode(), new.content)
         self.assertNotIn(b'name="prompt"', ru.content)
         self.assertEqual(report["counts"][Config.asr_model],
-                         {"error": 0, "empty": 0, "matches_reference": 1, "can_continue": 2})
+                         {"error": 0, "empty": 0, "matches_reference": 1, "can_continue": 2,
+                          "routed_needs_review": 1})
         self.assertEqual(report["counts"]["gpt-4o-mini-transcribe"]["empty"], 1)
+        self.assertFalse(report["rows"][0]["results"][Config.asr_model]["routed_needs_review"])
+        self.assertTrue(report["rows"][1]["results"][Config.asr_model]["routed_needs_review"])
