@@ -278,7 +278,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(asr.headers["authorization"], "Bearer mock-key")
         self.assertIn(b'filename="request.ogg"', asr.content)
         self.assertIn(b'name="model"\r\n\r\ngpt-transcribe\r\n', asr.content)
-        self.assertIn(b'name="languages[]"\r\n\r\nru\r\n', asr.content)
+        # Ordinary voice notes are auto-detected; dialogue still sends an explicit language.
+        self.assertNotIn(b'name="languages[]"', asr.content)
         self.assertNotIn(b'name="language"', asr.content)
         self.assertIn(OGG, asr.content)
         translation = self.requests("/smart_speaker")[0]
@@ -298,6 +299,35 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         asr, = self.requests("/v1/audio/transcriptions")
         self.assertIn(b'name="language"\r\n\r\nru\r\n', asr.content)
         self.assertNotIn(b'name="languages[]"', asr.content)
+
+    async def test_thai_voice_is_understood_translated_and_read_back(self):
+        self.asr_text = "ช้าๆ หน่อย"
+        self.dialogue_reply = ("unused", "Помедленнее, пожалуйста.")
+        await self.voice()
+        self.assertFalse(self.requests("/smart_speaker"))
+        completion = json.loads(self.requests("/v1/chat/completions")[0].content)
+        self.assertEqual(completion["messages"][-1]["content"], "ช้าๆ หน่อย")
+        self.assertEqual(completion["model"], Config.dialogue_model)
+        self.assertEqual(completion["reasoning_effort"], "none")
+        self.assertEqual(json.loads(self.requests("/thai_phonetic")[0].content), {"text_th": "ช้าๆ หน่อย"})
+        self.assertEqual(json.loads(self.requests("/tts")[0].content), {"text_th": "ช้าๆ หน่อย"})
+        voice, = self.calls("sendVoice")
+        self.assertIn("Я услышала", voice["caption"])
+        self.assertIn("Помедленнее, пожалуйста.", voice["caption"])
+        self.assertEqual(self.store.used(OTHER, bangkok_day()), 0)
+
+    async def test_thai_text_is_translated_without_a_mode_switch(self):
+        self.dialogue_reply = ("unused", "Сколько стоит?")
+        await self.text("ราคาเท่าไหร่")
+        self.assertFalse(self.requests("/smart_speaker"))
+        self.assertIn("Сколько стоит?", self.calls("sendVoice")[0]["caption"])
+
+    async def test_thai_understanding_failure_is_friendly_and_free(self):
+        self.asr_text = "ช้าๆ หน่อย"
+        self.dialogue_fails = True
+        await self.voice(OTHER)
+        self.assertFalse(self.calls("sendVoice"))
+        self.assertEqual(self.store.used(OTHER, bangkok_day()), 0)
 
     async def test_airport_voice_updates_one_waiting_message_after_recognition(self):
         self.asr_text = "Сколько стоит доехать до аэропорта?"

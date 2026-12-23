@@ -29,6 +29,16 @@ DIALOGUE_PROMPT = (
 )
 
 
+UNDERSTAND_PROMPT = (
+    "Translate the Thai phrase to natural, conversational Russian, the way a native speaker would say it. "
+    "Keep it short and faithful; do not explain. Return a JSON object with one key, ru, at most 160 characters."
+)
+# Speech may be Russian or Thai; naming both and a few everyday Thai phrases keeps short words from drifting.
+AUTO_ASR_PROMPT = (
+    "Русский или тайский язык. ช้าๆ หน่อย, ขอบคุณ, เท่าไหร่, ไม่เผ็ด, ห้องน้ำอยู่ที่ไหน, ไม่เอาถุง"
+)
+
+
 class ServiceError(Exception):
     def __init__(self, step: str):
         super().__init__(step)
@@ -114,9 +124,12 @@ class Services:
         )
         return await self.prepare_audio(audio) if self.prepare_audio else audio
 
-    async def transcribe(self, ogg: bytes, *, language: str = "ru", prompt: str | None = None) -> str:
-        language_field = "languages[]" if self.asr_model == "gpt-transcribe" else "language"
-        fields = {language_field: language, "model": self.asr_model}
+    async def transcribe(self, ogg: bytes, *, language: str | None = "ru", prompt: str | None = None) -> str:
+        # language=None lets the recognizer pick Russian or Thai by itself.
+        fields = {"model": self.asr_model}
+        if language:
+            language_field = "languages[]" if self.asr_model == "gpt-transcribe" else "language"
+            fields[language_field] = language
         if prompt:
             fields["prompt"] = prompt
         data = await self._post(
@@ -156,6 +169,29 @@ class Services:
         phonetic = sounds.get("phonetic")
         if not isinstance(phonetic, str) or not re.search(r"[а-яё]", phonetic, re.I) or len(phonetic) > 400:
             raise ServiceError("dialogue")
+        return Phrase(ru, thai, phonetic)
+
+    async def understand(self, thai: str) -> Phrase:
+        """Thai heard from the user -> Russian meaning plus a Russian-letter reading of the recognized text."""
+        body = {"model": self.dialogue_model, "max_completion_tokens": 300,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "system", "content": UNDERSTAND_PROMPT}, {"role": "user", "content": thai}]}
+        if self.dialogue_model.startswith("gpt-6"):
+            body["reasoning_effort"] = "none"
+        data = await self._post(
+            "understand", DIALOGUE_URL, headers={"Authorization": f"Bearer {self.openai_key}"},
+            json=body,
+        )
+        try:
+            ru = " ".join(json.loads(data["choices"][0]["message"]["content"])["ru"].split())
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ServiceError("understand") from exc
+        if not (0 < len(ru) <= 160 and re.search(r"[а-яё]", ru, re.I)):
+            raise ServiceError("understand")
+        sounds = await self._post("understand", f"{self.api_base}/thai_phonetic", json={"text_th": thai})
+        phonetic = sounds.get("phonetic")
+        if not isinstance(phonetic, str) or not re.search(r"[а-яё]", phonetic, re.I) or len(phonetic) > 400:
+            raise ServiceError("understand")
         return Phrase(ru, thai, phonetic)
 
     async def assess(self, phrase: Phrase, ogg: bytes) -> dict:
