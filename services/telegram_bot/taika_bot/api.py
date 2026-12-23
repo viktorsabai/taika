@@ -73,13 +73,17 @@ def parse_parts(raw: object) -> tuple[Part, ...]:
 class Services:
     def __init__(
         self, client: httpx.AsyncClient, api_base: str, openai_key: str, asr_model: str,
-        *, prepare_audio: Callable[[bytes], Awaitable[bytes]] | None = None,
+        *, dialogue_model: str, prepare_audio: Callable[[bytes], Awaitable[bytes]] | None = None,
+        tts_base: str = "", tts_token: str = "",
     ):
         self.client = client
         self.api_base = api_base
         self.openai_key = openai_key
         self.asr_model = asr_model
+        self.dialogue_model = dialogue_model
         self.prepare_audio = prepare_audio
+        self.tts_base = tts_base or api_base
+        self._tts_headers = {"Authorization": f"Bearer {tts_token}"} if tts_base and tts_token else {}
 
     async def _post(self, step: str, url: str, *, audio: bool = False, **kwargs):
         try:
@@ -114,14 +118,18 @@ class Services:
         return parse_parts(data.get("parts"))
 
     async def speak(self, thai: str) -> bytes:
-        audio = await self._post("tts", f"{self.api_base}/tts", audio=True, json={"text_th": thai})
+        audio = await self._post(
+            "tts", f"{self.tts_base}/tts", audio=True, json={"text_th": thai},
+            headers=self._tts_headers, follow_redirects=False,
+        )
         return await self.prepare_audio(audio) if self.prepare_audio else audio
 
     async def transcribe(self, ogg: bytes, *, language: str | None = "ru", prompt: str | None = None) -> str:
         # language=None lets the recognizer pick Russian or Thai by itself.
         fields = {"model": self.asr_model}
         if language:
-            fields["language"] = language
+            language_field = "languages[]" if self.asr_model == "gpt-transcribe" else "language"
+            fields[language_field] = language
         if prompt:
             fields["prompt"] = prompt
         data = await self._post(
@@ -140,10 +148,13 @@ class Services:
         for user, taika in history:
             messages.extend(({"role": "user", "content": user}, {"role": "assistant", "content": taika}))
         messages.append({"role": "user", "content": heard})
+        body = {"model": self.dialogue_model, "messages": messages, "max_completion_tokens": 450,
+                "response_format": {"type": "json_object"}}
+        if self.dialogue_model.startswith("gpt-6"):
+            body["reasoning_effort"] = "none"
         data = await self._post(
             "dialogue", DIALOGUE_URL, headers={"Authorization": f"Bearer {self.openai_key}"},
-            json={"model": "gpt-4o-mini", "messages": messages, "max_completion_tokens": 450,
-                  "response_format": {"type": "json_object"}},
+            json=body,
         )
         try:
             reply = json.loads(data["choices"][0]["message"]["content"])
@@ -162,11 +173,14 @@ class Services:
 
     async def understand(self, thai: str) -> Phrase:
         """Thai heard from the user -> Russian meaning plus a Russian-letter reading of the recognized text."""
+        body = {"model": self.dialogue_model, "max_completion_tokens": 300,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "system", "content": UNDERSTAND_PROMPT}, {"role": "user", "content": thai}]}
+        if self.dialogue_model.startswith("gpt-6"):
+            body["reasoning_effort"] = "none"
         data = await self._post(
             "understand", DIALOGUE_URL, headers={"Authorization": f"Bearer {self.openai_key}"},
-            json={"model": "gpt-4o-mini", "max_completion_tokens": 300,
-                  "response_format": {"type": "json_object"},
-                  "messages": [{"role": "system", "content": UNDERSTAND_PROMPT}, {"role": "user", "content": thai}]},
+            json=body,
         )
         try:
             ru = " ".join(json.loads(data["choices"][0]["message"]["content"])["ru"].split())

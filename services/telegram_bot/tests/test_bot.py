@@ -15,7 +15,7 @@ from telegram import Update
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
-from taika_bot.api import Part, Phrase, Services
+from taika_bot.api import Part, Phrase, ServiceError, Services
 from taika_bot.bot import APP_STORE_URL, BUILDING, LISTENING, START_TITLE, TaikaBot, register
 from taika_bot.card import PINK_MILK, pink_milk_gradient, render_card
 from taika_bot.config import Config
@@ -111,7 +111,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.telegram = TelegramStub()
         self.app = Application.builder().token(self.config.bot_token).request(self.telegram).updater(None).build()
         self.bot = TaikaBot(self.config, Services(
-            self.client, self.config.api_base, self.config.openai_key, self.config.asr_model
+            self.client, self.config.api_base, self.config.openai_key, self.config.asr_model,
+            dialogue_model=self.config.dialogue_model,
         ), self.store)
         register(self.app, self.bot)
         await self.app.initialize()
@@ -152,7 +153,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(503)
             return httpx.Response(200, json={"parts": [{"p": READING, "m": "приветствие"}]})
         if path == "/v1/audio/transcriptions":
-            thai = b'name="language"\r\n\r\nth\r\n' in request.content
+            thai = b'name="languages[]"\r\n\r\nth\r\n' in request.content
             return httpx.Response(200, json={"text": self.thai_asr_text if thai else self.asr_text})
         if path == "/v1/chat/completions":
             thai, ru = self.dialogue_reply
@@ -276,7 +277,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         asr = self.requests("/v1/audio/transcriptions")[0]
         self.assertEqual(asr.headers["authorization"], "Bearer mock-key")
         self.assertIn(b'filename="request.ogg"', asr.content)
-        self.assertNotIn(b'name="language"', asr.content)  # Russian or Thai is detected, not forced
+        self.assertIn(b'name="model"\r\n\r\ngpt-transcribe\r\n', asr.content)
+        # Ordinary voice notes are auto-detected; dialogue still sends an explicit language.
+        self.assertNotIn(b'name="languages[]"', asr.content)
+        self.assertNotIn(b'name="language"', asr.content)
         self.assertIn(OGG, asr.content)
         translation = self.requests("/smart_speaker")[0]
         self.assertNotIn("authorization", translation.headers)
@@ -288,6 +292,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.calls("editMessageText")[-1]["text"], BUILDING)
         self.assertEqual(self.calls("deleteMessage")[-1]["message_id"], 1001)
 
+    async def test_legacy_transcription_override_uses_the_singular_language_hint(self):
+        services = Services(self.client, self.config.api_base, self.config.openai_key, "gpt-4o-mini-transcribe",
+                            dialogue_model=self.config.dialogue_model)
+        await services.transcribe(OGG)
+        asr, = self.requests("/v1/audio/transcriptions")
+        self.assertIn(b'name="language"\r\n\r\nru\r\n', asr.content)
+        self.assertNotIn(b'name="languages[]"', asr.content)
+
     async def test_thai_voice_is_understood_translated_and_read_back(self):
         self.asr_text = "ช้าๆ หน่อย"
         self.dialogue_reply = ("unused", "Помедленнее, пожалуйста.")
@@ -295,6 +307,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests("/smart_speaker"))
         completion = json.loads(self.requests("/v1/chat/completions")[0].content)
         self.assertEqual(completion["messages"][-1]["content"], "ช้าๆ หน่อย")
+        self.assertEqual(completion["model"], Config.dialogue_model)
+        self.assertEqual(completion["reasoning_effort"], "none")
         self.assertEqual(json.loads(self.requests("/thai_phonetic")[0].content), {"text_th": "ช้าๆ หน่อย"})
         self.assertEqual(json.loads(self.requests("/tts")[0].content), {"text_th": "ช้าๆ หน่อย"})
         voice, = self.calls("sendVoice")
@@ -422,7 +436,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.voice(message_id=502)  # duplicates don't generate a second reply
         requests = self.requests("/v1/chat/completions")
         self.assertEqual(len(requests), 2)
-        prompt, *recent = json.loads(requests[-1].content)["messages"]
+        payload = json.loads(requests[-1].content)
+        self.assertEqual(payload["model"], "gpt-6-luna")
+        self.assertEqual(payload["reasoning_effort"], "none")
+        prompt, *recent = payload["messages"]
         self.assertIn("ขอบคุณที่ถามนะคะ", prompt["content"])
         self.assertIn("everyday Central Thai", prompt["content"])
         self.assertEqual([(entry["role"], entry["content"]) for entry in recent],
@@ -430,7 +447,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                           ("assistant", DIALOGUE_REPLY), ("user", DIALOGUE_HEARD)])
         asr = self.requests("/v1/audio/transcriptions")
         for request, language in zip(asr, (b"th", b"ru", b"th"), strict=True):
-            self.assertIn(b'name="language"\r\n\r\n' + language + b"\r\n", request.content)
+            self.assertIn(b'name="languages[]"\r\n\r\n' + language + b"\r\n", request.content)
         self.assertIn(OPENING.thai.encode(), asr[0].content)
         self.assertNotIn(b'name="prompt"', asr[1].content)
         self.assertIn(DIALOGUE_REPLY.encode(), asr[2].content)
@@ -776,7 +793,59 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests("/assess")), 1)
 
 
+class PilotVoiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_speech_uses_pilot_host_and_token(self):
+        requests = []
+
+        def backend(request):
+            requests.append(request)
+            if request.url.path == "/tts":
+                return httpx.Response(200, content=MP3, headers={"Content-Type": "audio/mpeg"})
+            return httpx.Response(200, json={"thai": TH, "phonetic": READING})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client:
+            services = Services(client, Config.api_base, "key", Config.asr_model, dialogue_model=Config.dialogue_model,
+                                tts_base="https://pilot.example", tts_token="pilot-key")
+            self.assertEqual(await services.speak(TH), MP3)
+            self.assertEqual((await services.translate(RU, "female")).thai, TH)
+        speech, translate = requests
+        self.assertEqual(str(speech.url), "https://pilot.example/tts")
+        self.assertEqual(speech.headers["Authorization"], "Bearer pilot-key")
+        self.assertEqual(str(translate.url), f"{Config.api_base}/smart_speaker")
+        self.assertNotIn("Authorization", translate.headers)
+
+    async def test_no_redirect_or_implicit_production_fallback(self):
+        def backend(request):
+            self.assertEqual(str(request.url), "https://pilot.example/tts")
+            return httpx.Response(307, headers={"location": f"{Config.api_base}/tts"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend), follow_redirects=True) as client:
+            services = Services(client, Config.api_base, "key", Config.asr_model, dialogue_model=Config.dialogue_model,
+                                tts_base="https://pilot.example", tts_token="pilot-key")
+            with self.assertRaises(ServiceError):
+                await services.speak(TH)
+
+
 class UnitTest(unittest.TestCase):
+    def test_pilot_voice_config_requires_isolated_https_origin_and_token(self):
+        env = {"TELEGRAM_BOT_TOKEN": "123:dummy", "OPENAI_API_KEY": "mock-key"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(Config.from_env().tts_base, "")
+        for origin, token in (
+            ("https://pilot.example", ""), ("", "pilot-key"), ("http://pilot.example", "pilot-key"),
+            (Config.api_base, "pilot-key"), ("https://user@pilot.example", "pilot-key"),
+        ):
+            with self.subTest(origin=origin), patch.dict(
+                "os.environ", env | {"TAIKA_TTS_BASE_URL": origin, "TAIKA_STAGING_TOKEN": token}, clear=True
+            ), self.assertRaisesRegex(ValueError, "TAIKA_TTS_BASE_URL"):
+                Config.from_env()
+        with patch.dict("os.environ", env | {
+            "TAIKA_TTS_BASE_URL": "https://pilot.example/", "TAIKA_STAGING_TOKEN": "pilot-key",
+        }, clear=True):
+            config = Config.from_env()
+            self.assertEqual(config.tts_base, "https://pilot.example")
+            self.assertNotIn("pilot-key", repr(config))
+
     def test_owner_id_is_loaded_from_environment_and_validated(self):
         env = {"TELEGRAM_BOT_TOKEN": "123:dummy", "OPENAI_API_KEY": "mock-key", "TAIKA_OWNER_USER_ID": "42"}
         with patch.dict("os.environ", env, clear=True):

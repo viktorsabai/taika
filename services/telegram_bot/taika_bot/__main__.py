@@ -40,7 +40,11 @@ def main() -> None:
             await web_runner.cleanup()
         await client.aclose()
 
-    services = Services(client, config.api_base, config.openai_key, config.asr_model, prepare_audio=slow_speech)
+    services = Services(
+        client, config.api_base, config.openai_key, config.asr_model,
+        dialogue_model=config.dialogue_model, prepare_audio=slow_speech,
+        tts_base=config.tts_base, tts_token=config.tts_token,
+    )
     try:
         application = (
             Application.builder()
