@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .api import Part, Phrase
@@ -75,6 +76,16 @@ class Store:
                 payload TEXT NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS reels_phrases (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                ru TEXT NOT NULL,
+                thai TEXT NOT NULL,
+                phonetic TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                UNIQUE (user_id, ru, thai)
+            );
             CREATE TABLE IF NOT EXISTS dialogue_openings (
                 user_id INTEGER PRIMARY KEY,
                 thai TEXT NOT NULL
@@ -91,6 +102,30 @@ class Store:
             with self.db:
                 self.db.execute("DELETE FROM phrases WHERE created_at <= ?", (now - PHRASE_TTL,))
             self.next_cleanup = now + 3600
+
+    # Reels Maker phrase history. Kept apart from analytics and from the 7-day phrase buttons.
+    def reels_remember(self, user_id: int, phrase: Phrase, source: str) -> str:
+        with self.db:
+            self.db.execute("""
+                INSERT INTO reels_phrases (id, user_id, ru, thai, phonetic, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, ru, thai) DO UPDATE SET created_at = excluded.created_at
+            """, (uuid4().hex, user_id, phrase.ru, phrase.thai, phrase.phonetic, source, time.time()))
+        return self.db.execute(
+            "SELECT id FROM reels_phrases WHERE user_id = ? AND ru = ? AND thai = ?",
+            (user_id, phrase.ru, phrase.thai),
+        ).fetchone()["id"]
+
+    def reels_phrases(self, user_id: int, limit: int = 60) -> list[tuple[str, Phrase, str]]:
+        rows = self.db.execute(
+            "SELECT id, ru, thai, phonetic, source FROM reels_phrases WHERE user_id = ? "
+            "ORDER BY created_at DESC LIMIT ?", (user_id, limit),
+        )
+        return [(row["id"], Phrase(row["ru"], row["thai"], row["phonetic"]), row["source"]) for row in rows]
+
+    def reels_forget(self, user_id: int, phrase_id: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM reels_phrases WHERE id = ? AND user_id = ?", (phrase_id, user_id))
 
     def politeness(self, user_id: int) -> str:
         row = self.db.execute("SELECT politeness FROM users WHERE id = ?", (user_id,)).fetchone()
