@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Reels Maker</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { --bg:#0b0b0d; --card:#17171b; --line:#2a2a31; --text:#f4f4f6; --dim:#8c8c97; --pink:#ff4d8d; --blue:#4da3ff; --red:#ff3b30; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font:16px/1.35 -apple-system, "SF Pro Text", system-ui, sans-serif; overscroll-behavior:none; }
+  .screen { display:none; position:fixed; inset:0; flex-direction:column; }
+  .screen.on { display:flex; }
+  button { font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding:10px 14px; }
+  button:active { opacity:.6; }
+  button.primary { background:var(--pink); border-color:var(--pink); font-weight:700; color:#fff; }
+  button:disabled { opacity:.35; }
+  .mono { font-family:ui-monospace, "SF Mono", Menlo, monospace; font-size:12px; letter-spacing:.06em;
+    text-transform:uppercase; color:var(--dim); }
+
+  /* home */
+  #home { padding:calc(env(safe-area-inset-top) + 14px) 16px calc(env(safe-area-inset-bottom) + 14px); overflow-y:auto; }
+  h1 { font-size:22px; margin:0 0 2px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  .row > input { flex:1; min-width:0; }
+  input[type=text] { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line);
+    border-radius:12px; padding:11px 12px; }
+  .list { display:flex; flex-direction:column; gap:8px; margin:8px 0 18px; }
+  .item { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px;
+    display:flex; gap:10px; align-items:center; }
+  .item .txt { flex:1; min-width:0; }
+  .item .ru { font-weight:600; }
+  .item .rd { color:var(--blue); font-size:14px; white-space:pre-wrap; word-break:break-word; }
+  .item button { padding:6px 10px; }
+  .hint { color:var(--dim); font-size:14px; }
+  #go { position:sticky; bottom:0; width:100%; padding:14px; font-size:17px; }
+  #msg { min-height:18px; color:var(--dim); font-size:13px; margin:6px 0; }
+
+  /* shoot */
+  #shoot { background:#000; }
+  #cam { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; background:#000; }
+  #cam.mirror { transform:scaleX(-1); }
+  .top { position:absolute; top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:center;
+    padding:calc(env(safe-area-inset-top) + 8px) 12px 8px; background:linear-gradient(#000a, transparent); z-index:2; }
+  .top button { background:#0008; border-color:#fff3; }
+  #timer { color:var(--red); font-weight:700; min-width:60px; text-align:center; font-variant-numeric:tabular-nums; }
+  #prompter { position:absolute; left:0; right:0; bottom:0; z-index:2; padding:14px 14px 0;
+    background:linear-gradient(transparent, #000d 18%, #000e); }
+  #pcount { text-align:center; }
+  #pread { font-size:var(--fs, 34px); font-weight:800; line-height:1.25; text-align:center; white-space:pre-wrap;
+    word-break:break-word; max-height:34vh; overflow-y:auto; text-shadow:0 1px 8px #000; }
+  #pru { text-align:center; color:#fffb; font-size:14px; margin-top:6px; }
+  .ctl { display:flex; align-items:center; justify-content:space-between; gap:10px;
+    padding:12px 0 calc(env(safe-area-inset-bottom) + 12px); }
+  .ctl button { background:#fff2; border-color:#fff3; min-width:58px; }
+  #rec { width:74px; height:74px; border-radius:50%; padding:0; background:transparent; border:4px solid #fff;
+    position:relative; flex:none; }
+  #rec::after { content:""; position:absolute; inset:7px; background:var(--red); border-radius:50%; transition:.15s; }
+  #rec.on::after { inset:20px; border-radius:6px; }
+
+  /* her card */
+  #her { background:#fff; color:#111; align-items:center; justify-content:center; text-align:center; padding:24px;
+    z-index:10; }
+  #her .ru { font-size:15px; color:#666; margin-bottom:14px; }
+  #her .th { font-size:clamp(40px, 13vw, 76px); font-weight:700; line-height:1.25; word-break:break-word; }
+  #her button { margin-top:26px; font-size:19px; padding:16px 26px; }
+  #her .close { position:absolute; top:calc(env(safe-area-inset-top) + 10px); right:14px; background:#eee; color:#111; border:0; }
+
+  /* takes */
+  #takes { padding:calc(env(safe-area-inset-top) + 14px) 16px calc(env(safe-area-inset-bottom) + 14px); overflow-y:auto; }
+  .take { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:10px; margin-bottom:12px; }
+  .take video { width:100%; max-height:46vh; border-radius:10px; background:#000; }
+  .take .acts { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  .take .acts button { flex:1 1 auto; }
+  .star.on { color:#ffd60a; border-color:#ffd60a; }
+</style>
+</head>
+<body>
+
+<section id="home" class="screen on">
+  <div class="row" style="justify-content:space-between">
+    <div><h1>🎬 Reels Maker</h1><div class="mono">камера за кадром · только для тебя</div></div>
+    <button id="to-takes">Дубли <span id="takes-n">0</span></button>
+  </div>
+
+  <p class="mono" style="margin:18px 0 6px">Новая фраза</p>
+  <div class="row">
+    <input id="new-ru" type="text" placeholder="Скажи по-русски, что нужно" enterkeyhint="send" maxlength="120">
+    <button id="add" class="primary">Тайка</button>
+  </div>
+  <div id="msg"></div>
+
+  <p class="mono" style="margin:12px 0 0">Сцена · порядок съёмки</p>
+  <div id="scene" class="list"></div>
+
+  <p class="mono" style="margin:0">История · из диалога и переводов</p>
+  <div id="history" class="list"></div>
+
+  <button id="go" class="primary" disabled>Снимать</button>
+</section>
+
+<section id="shoot" class="screen">
+  <video id="cam" playsinline muted autoplay></video>
+  <div class="top">
+    <button id="back">← Сцена</button>
+    <div id="timer"></div>
+    <button id="flip">🔄</button>
+  </div>
+  <div id="prompter">
+    <div id="pcount" class="mono"></div>
+    <div id="pread"></div>
+    <div id="pru"></div>
+    <div class="ctl">
+      <button id="prev">‹</button>
+      <button id="fsm">A−</button>
+      <button id="rec" aria-label="REC"></button>
+      <button id="fbig">A+</button>
+      <button id="next">›</button>
+    </div>
+    <div class="ctl" style="padding-top:0">
+      <button id="show" style="flex:1">Показать ей</button>
+      <button id="to-takes2">Дубли <span id="takes-n2">0</span></button>
+    </div>
+  </div>
+</section>
+
+<section id="her" class="screen">
+  <button class="close" id="her-close">Закрыть</button>
+  <div class="ru" id="her-ru"></div>
+  <div class="th" id="her-th"></div>
+  <button id="speak" class="primary">🔊 Сказать голосом</button>
+</section>
+
+<section id="takes" class="screen">
+  <div class="row" style="justify-content:space-between; margin-bottom:12px">
+    <h1>Дубли</h1><button id="takes-back">← Назад</button>
+  </div>
+  <div id="takes-status" class="hint" style="min-height:20px"></div>
+  <div id="takes-list"></div>
+</section>
+
+<script>
+"use strict";
+const tg = window.Telegram && Telegram.WebApp;
+try { tg.ready(); tg.expand(); tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (e) {}
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+};
+
+// ---------- API (every call carries Telegram's signed initData; the server checks the owner) ----------
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "X-Init-Data": tg ? tg.initData : "", ...(opts.headers || {}) } });
+  if (!res.ok) throw new Error(path + " " + res.status);
+  return res;
+}
+
+// ---------- state ----------
+let history = store.get("phrases", []);   // cached so the scene works offline
+let scene = store.get("scene", []);       // full phrase objects
+let cursor = 0;
+const audioCache = new Map();             // phrase id -> blob
+
+function show(id) {
+  document.querySelectorAll(".screen").forEach(s => s.classList.toggle("on", s.id === id));
+}
+
+// ---------- home: history + new phrase + scene ----------
+function phraseRow(p, buttons) {
+  const row = document.createElement("div"); row.className = "item";
+  const t = document.createElement("div"); t.className = "txt";
+  const ru = document.createElement("div"); ru.className = "ru"; ru.textContent = p.ru;
+  const rd = document.createElement("div"); rd.className = "rd"; rd.textContent = p.reading;
+  t.append(ru, rd); row.append(t, ...buttons);
+  return row;
+}
+function btn(label, fn) { const b = document.createElement("button"); b.textContent = label; b.onclick = fn; return b; }
+
+function renderHome() {
+  const sc = $("scene"); sc.textContent = "";
+  if (!scene.length) { const h = document.createElement("div"); h.className = "hint"; h.textContent = "Пока пусто. Добавь фразы из истории или напиши новую."; sc.append(h); }
+  scene.forEach((p, i) => sc.append(phraseRow(p, [
+    btn("↑", () => move(i, -1)), btn("↓", () => move(i, 1)), btn("✕", () => { scene.splice(i, 1); saveScene(); }),
+  ])));
+  const hs = $("history"); hs.textContent = "";
+  history.forEach(p => hs.append(phraseRow(p, [
+    btn("＋", () => { scene.push(p); saveScene(); }),
+    btn("✕", async () => { try { await api("/reels/api/phrases/" + p.id, { method: "DELETE" }); } catch (e) {}
+      history = history.filter(x => x.id !== p.id); store.set("phrases", history); renderHome(); }),
+  ])));
+  $("go").disabled = !scene.length;
+}
+function move(i, d) { const j = i + d; if (j < 0 || j >= scene.length) return; [scene[i], scene[j]] = [scene[j], scene[i]]; saveScene(); }
+function saveScene() { store.set("scene", scene); renderHome(); }
+
+async function loadHistory() {
+  try {
+    history = (await (await api("/reels/api/phrases")).json()).phrases;
+    store.set("phrases", history);
+    // keep scene entries in sync with deletions/edits is not needed: scene holds its own copies
+  } catch (e) { $("msg").textContent = "Без сети: показываю сохранённую историю."; }
+  renderHome();
+}
+
+async function addPhrase() {
+  const ru = $("new-ru").value.trim(); if (!ru) return;
+  $("add").disabled = true; $("msg").textContent = "Тайка думает…";
+  try {
+    const p = await (await api("/reels/api/phrases", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ru }) })).json();
+    history = [p, ...history.filter(x => x.id !== p.id)]; store.set("phrases", history);
+    scene.push(p); store.set("scene", scene);
+    $("new-ru").value = ""; $("msg").textContent = "";
+  } catch (e) { $("msg").textContent = "Не вышло перевести. Нужна сеть, попробуй ещё раз."; }
+  $("add").disabled = false; renderHome();
+}
+$("add").onclick = addPhrase;
+$("new-ru").onkeydown = e => { if (e.key === "Enter") addPhrase(); };
+
+// ---------- shooting ----------
+let stream = null, facing = "environment", recorder = null, chunks = [], recStart = 0, tick = null;
+
+async function openCamera() {
+  closeCamera();
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: facing }, height: { ideal: 1920 }, width: { ideal: 1080 } }, audio: true,
+  });
+  const cam = $("cam"); cam.srcObject = stream; cam.classList.toggle("mirror", facing === "user");
+  await cam.play().catch(() => {});
+}
+function closeCamera() { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } }
+
+function renderPrompter() {
+  const p = scene[cursor]; if (!p) return;
+  $("pcount").textContent = (cursor + 1) + " / " + scene.length;
+  $("pread").textContent = p.reading;      // Russian-letter transliteration with tone arrows only
+  $("pru").textContent = p.ru;
+}
+async function startShoot() {
+  if (!scene.length) return;
+  cursor = Math.min(cursor, scene.length - 1);
+  show("shoot"); renderPrompter();
+  try { await openCamera(); } catch (e) { alert("Нет доступа к камере или микрофону. Разреши их в настройках Telegram."); show("home"); return; }
+  prefetchAudio();
+}
+async function prefetchAudio() {          // so the show-her button answers instantly, even on bad signal
+  for (const p of scene) { if (!audioCache.has(p.id)) { try { audioCache.set(p.id, await (await api("/reels/api/speak/" + p.id)).blob()); } catch (e) {} } }
+}
+$("go").onclick = startShoot;
+$("back").onclick = () => { if (recorder) return; closeCamera(); show("home"); };
+$("prev").onclick = () => { cursor = Math.max(0, cursor - 1); renderPrompter(); };
+$("next").onclick = () => { cursor = Math.min(scene.length - 1, cursor + 1); renderPrompter(); };
+$("flip").onclick = async () => {
+  if (recorder) return;                    // one camera per take; switch between takes
+  facing = facing === "user" ? "environment" : "user";
+  try { await openCamera(); } catch (e) { facing = facing === "user" ? "environment" : "user"; }
+};
+let fs = store.get("fs", 34);
+function applyFs() { document.documentElement.style.setProperty("--fs", fs + "px"); store.set("fs", fs); }
+$("fsm").onclick = () => { fs = Math.max(20, fs - 4); applyFs(); };
+$("fbig").onclick = () => { fs = Math.min(64, fs + 4); applyFs(); };
+applyFs();
+
+function pickMime() {
+  if (!window.MediaRecorder) return "";
+  return ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(t => MediaRecorder.isTypeSupported(t)) || "";
+}
+$("rec").onclick = () => recorder ? stopRec() : startRec();
+function startRec() {
+  if (!stream) return;
+  const mime = pickMime();
+  // Only the raw camera stream is recorded: the prompter and cards are HTML on top, never in the file.
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8e6 } : {});
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onstop = async () => {
+    const type = (recorder.mimeType || mime || "video/mp4").split(";")[0];
+    const blob = new Blob(chunks, { type }); recorder = null; chunks = [];
+    $("rec").classList.remove("on"); clearInterval(tick); $("timer").textContent = "";
+    try { tg.disableClosingConfirmation(); } catch (e) {}
+    if (blob.size) { await addTake({ id: String(Date.now()), blob, type, ts: Date.now(), star: false }); }
+  };
+  recorder.start(1000);
+  recStart = Date.now(); $("rec").classList.add("on");
+  tick = setInterval(() => { const s = Math.floor((Date.now() - recStart) / 1000); $("timer").textContent = "● " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }, 250);
+  try { tg.enableClosingConfirmation(); } catch (e) {}
+}
+function stopRec() { if (recorder && recorder.state !== "inactive") recorder.stop(); }
+
+// ---------- show-her card ----------
+$("show").onclick = () => {
+  const p = scene[cursor]; if (!p) return;
+  $("her-ru").textContent = p.ru; $("her-th").textContent = p.thai; show("her");
+};
+$("her-close").onclick = () => show("shoot");     // camera/recording keep running underneath
+$("speak").onclick = async () => {
+  const p = scene[cursor]; if (!p) return;
+  try {
+    if (!audioCache.has(p.id)) audioCache.set(p.id, await (await api("/reels/api/speak/" + p.id)).blob());
+    const a = new Audio(URL.createObjectURL(audioCache.get(p.id)));
+    a.volume = 1; await a.play();                 // plays from the phone speaker, so the recording picks it up too
+  } catch (e) { $("her-ru").textContent = "Не получилось озвучить. Нужна сеть."; }
+};
+
+// ---------- takes (kept on the phone in IndexedDB until you delete them) ----------
+let db = null, takes = [];
+function openDb() {
+  return new Promise(res => {
+    try {
+      const r = indexedDB.open("reels", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("takes", { keyPath: "id" });
+      r.onsuccess = () => res(r.result); r.onerror = () => res(null);
+    } catch (e) { res(null); }
+  });
+}
+function tx(mode, fn) {
+  return new Promise(res => { if (!db) return res(null); try { const t = db.transaction("takes", mode); const r = fn(t.objectStore("takes")); t.oncomplete = () => res(r && r.result); t.onerror = () => res(null); } catch (e) { res(null); } });
+}
+async function addTake(t) { takes.unshift(t); await tx("readwrite", s => s.put(t)); updateTakesCount(); }
+function updateTakesCount() { $("takes-n").textContent = $("takes-n2").textContent = takes.length; }
+
+function takeName(t) { return "take-" + new Date(t.ts).toISOString().slice(0, 19).replace(/[:T]/g, "-") + "." + (t.type.includes("mp4") ? "mp4" : t.type.includes("quicktime") ? "mov" : "webm"); }
+function setStatus(s) { $("takes-status").textContent = s; }
+
+async function saveToPhone(t) {
+  const file = new File([t.blob], takeName(t), { type: t.type });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); return; }
+  } catch (e) { if (e && e.name === "AbortError") return; }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(t.blob); a.download = file.name;
+  document.body.append(a); a.click(); a.remove();
+  setStatus("Если файл не сохранился, нажми «Отправить в чат» и сохрани оттуда.");
+}
+async function sendToChat(t, b) {
+  b.disabled = true; setStatus("Отправляю в чат с ботом…");
+  try {
+    await api("/reels/api/take", { method: "POST", headers: { "Content-Type": t.type }, body: t.blob });
+    setStatus("Отправлено в чат с ботом. Оттуда сохраняй в телефон.");
+  } catch (e) { setStatus("Не отправилось (слабый сигнал или файл больше 50 МБ). Дубль остался на телефоне."); }
+  b.disabled = false;
+}
+function renderTakes() {
+  const list = $("takes-list"); list.textContent = "";
+  if (!takes.length) { list.append(Object.assign(document.createElement("div"), { className: "hint", textContent: "Дублей пока нет." })); return; }
+  takes.forEach(t => {
+    const box = document.createElement("div"); box.className = "take";
+    const v = document.createElement("video"); v.controls = true; v.playsInline = true; v.src = URL.createObjectURL(t.blob);
+    const acts = document.createElement("div"); acts.className = "acts";
+    const star = btn(t.star ? "★" : "☆", async () => { t.star = !t.star; await tx("readwrite", s => s.put(t)); renderTakes(); });
+    star.className = "star" + (t.star ? " on" : "");
+    const save = btn("Сохранить в телефон", () => saveToPhone(t));
+    const send = btn("Отправить в чат", () => sendToChat(t, send));
+    const del = btn("🗑", async () => { if (!confirm("Удалить дубль?")) return; takes = takes.filter(x => x.id !== t.id); await tx("readwrite", s => s.delete(t.id)); updateTakesCount(); renderTakes(); });
+    acts.append(star, save, send, del); box.append(v, acts); list.append(box);
+  });
+}
+let backTo = "home";
+function openTakes(from) { backTo = from; setStatus(""); renderTakes(); show("takes"); }
+$("to-takes").onclick = () => openTakes("home");
+$("to-takes2").onclick = () => { if (recorder) return; openTakes("shoot"); };
+$("takes-back").onclick = () => { document.querySelectorAll("#takes-list video").forEach(v => v.pause()); show(backTo); };
+
+// ---------- boot ----------
+(async function () {
+  db = await openDb();
+  takes = ((await tx("readonly", s => s.getAll())) || []).sort((a, b) => b.ts - a.ts);
+  updateTakesCount(); renderHome(); loadHistory();
+})();
+</script>
+</body>
+</html>

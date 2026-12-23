@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from telegram import (
     BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, ReplyParameters, Update,
+    WebAppInfo,
 )
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
@@ -155,6 +156,22 @@ class TaikaBot:
         # Owner-only evaluation until Telegram payments grant a real entitlement.
         return user_id == self.config.owner_user_id
 
+    def _can_reels(self, user_id: int) -> bool:
+        # Internal tool: owner only, and only once the mini app has a public https address.
+        return user_id == self.config.owner_user_id and bool(self.config.reels_url)
+
+    def _reels_button(self) -> InlineKeyboardButton:
+        return InlineKeyboardButton("🎬 Reels Maker", web_app=WebAppInfo(f"{self.config.reels_url}/reels"))
+
+    async def reels(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._can_reels(update.effective_user.id):
+            await self.unsupported(update, _context)
+            return
+        await update.effective_message.reply_text(
+            "Камера за кадром: суфлёр с транскрипцией и карточка «Показать ей».",
+            reply_markup=InlineKeyboardMarkup([[self._reels_button()]]),
+        )
+
     def _settings(self, user_id: int, *, show_app: bool = True) -> tuple[str, InlineKeyboardMarkup]:
         female = self.store.politeness(user_id) == "female"
         ending = (
@@ -167,6 +184,8 @@ class TaikaBot:
                     style=None if female else "primary"),
         ], [_button("Диалог с Тайкой" if self._can_dialogue(user_id) else "🔒 Диалог с Тайкой", "dialog"),
             _button("Мой доступ", "plan")]]
+        if self._can_reels(user_id):
+            rows.append([self._reels_button()])
         if show_app:
             rows.append([_app_button()])
         return f"<b>Я говорю как</b>\nВ конце фразы: {ending}.", InlineKeyboardMarkup(rows)
@@ -388,6 +407,8 @@ class TaikaBot:
                 if ru is None:
                     return
                 hint = await self.services.translate(ru, self.store.politeness(user_id))
+                if self._can_reels(user_id):
+                    self.store.reels_remember(user_id, hint, "dialog")
                 next_state = replace(
                     state, hint=hint, help_pending=False, hints_used=state.hints_used + 1,
                     last_input=message.message_id,
@@ -562,6 +583,9 @@ class TaikaBot:
             return
         audio = await self.services.speak(phrase.thai)
         phrase_id = uuid4().hex
+        if self._can_reels(user_id):
+            for step in steps:
+                self.store.reels_remember(user_id, step, "translate")
         await message.reply_voice(
             InputFile(audio, filename="taika.mp3"),
             caption=caption,
@@ -735,6 +759,7 @@ def register(application: Application, bot: TaikaBot) -> None:
     application.add_handler(CommandHandler("app", bot.app, filters=private))
     application.add_handler(CommandHandler("dialog", bot.dialog, filters=private))
     application.add_handler(CommandHandler("dialog_end", bot.dialog_end, filters=private))
+    application.add_handler(CommandHandler("reels", bot.reels, filters=private))
     application.add_handler(MessageHandler(private & ~filters.COMMAND & (filters.TEXT | filters.VOICE), bot.input))
     application.add_handler(MessageHandler(private, bot.unsupported))
     application.add_handler(CallbackQueryHandler(

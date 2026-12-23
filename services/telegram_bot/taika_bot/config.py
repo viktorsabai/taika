@@ -18,6 +18,9 @@ class Config:
     latin_font: str = "Inter-Regular"
     reading_font: str = "Inter-SemiBold"
     thai_font: str = "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"
+    # Reels Maker (owner-only mini app). Off unless REELS_PUBLIC_URL is an https URL.
+    reels_url: str | None = None
+    web_port: int = 8080
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -49,6 +52,14 @@ class Config:
         except ValueError:
             raise ValueError("TAIKA_OWNER_USER_ID must be a positive Telegram user ID") from None
 
+        reels_url = os.getenv("REELS_PUBLIC_URL", "").strip().rstrip("/") or None
+        if reels_url and not reels_url.startswith("https://"):
+            raise ValueError("REELS_PUBLIC_URL must be an https:// URL")
+        try:
+            web_port = int(os.getenv("PORT", str(cls.web_port)))
+        except ValueError:
+            raise ValueError("PORT must be an integer") from None
+
         return cls(
             bot_token=token,
             openai_key=key,
@@ -61,4 +72,6 @@ class Config:
             latin_font=os.getenv("TAIKA_LATIN_FONT", cls.latin_font),
             reading_font=os.getenv("TAIKA_READING_FONT", cls.reading_font),
             thai_font=os.getenv("TAIKA_THAI_FONT", cls.thai_font),
+            reels_url=reels_url,
+            web_port=web_port,
         )

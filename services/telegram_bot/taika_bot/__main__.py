@@ -8,6 +8,7 @@ from .api import Services
 from .audio import slow_speech
 from .bot import TaikaBot, register, setup_commands
 from .card import check_fonts
+from .reels import ReelsApp, start_server
 from .config import Config
 from .store import Store
 
@@ -26,9 +27,20 @@ def main() -> None:
     client = httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10))
     store = Store(config.db_path)
 
+    web_runner = None
+
+    async def start_web(application: Application) -> None:
+        nonlocal web_runner
+        await setup_commands(application)
+        if config.reels_url and config.owner_user_id:
+            web_runner = await start_server(ReelsApp(config, services, store, application.bot))
+
     async def close_client(_application: Application) -> None:
+        if web_runner is not None:
+            await web_runner.cleanup()
         await client.aclose()
 
+    services = Services(client, config.api_base, config.openai_key, config.asr_model, prepare_audio=slow_speech)
     try:
         application = (
             Application.builder()
@@ -37,11 +49,10 @@ def main() -> None:
             .read_timeout(20)
             .write_timeout(20)
             .media_write_timeout(30)
-            .post_init(setup_commands)
+            .post_init(start_web)
             .post_shutdown(close_client)
             .build()
         )
-        services = Services(client, config.api_base, config.openai_key, config.asr_model, prepare_audio=slow_speech)
         register(application, TaikaBot(config, services, store))
         application.run_polling(allowed_updates=["message", "callback_query"])
     except InvalidToken:
