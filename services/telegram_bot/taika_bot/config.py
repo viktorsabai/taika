@@ -22,6 +22,9 @@ class Config:
     thai_font: str = "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"
     tts_base: str = ""
     tts_token: str = field(default="", repr=False)
+    # Reels Maker (owner-only mini app). Off unless REELS_PUBLIC_URL is an https URL.
+    reels_url: str | None = None
+    web_port: int = 8080
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -63,6 +66,14 @@ class Config:
                     or target.username is not None or target.query or target.fragment or target.path):
                 raise ValueError("Set TAIKA_TTS_BASE_URL to a separate HTTPS origin and set TAIKA_STAGING_TOKEN")
 
+        reels_url = os.getenv("REELS_PUBLIC_URL", "").strip().rstrip("/") or None
+        if reels_url and not reels_url.startswith("https://"):
+            raise ValueError("REELS_PUBLIC_URL must be an https:// URL")
+        try:
+            web_port = int(os.getenv("PORT", str(cls.web_port)))
+        except ValueError:
+            raise ValueError("PORT must be an integer") from None
+
         return cls(
             bot_token=token,
             openai_key=key,
@@ -78,4 +89,6 @@ class Config:
             thai_font=os.getenv("TAIKA_THAI_FONT", cls.thai_font),
             tts_base=tts_base,
             tts_token=tts_token,
+            reels_url=reels_url,
+            web_port=web_port,
         )
