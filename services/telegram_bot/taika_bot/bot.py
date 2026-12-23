@@ -16,7 +16,7 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from .api import Part, Phrase, ServiceError, Services
+from .api import AUTO_ASR_PROMPT, Part, Phrase, ServiceError, Services
 from .card import CardMode, render_card
 from .config import Config
 from .dialogue import (
@@ -66,8 +66,14 @@ SERVICE_MESSAGES = {
     "tts": "Я пока без голоса. Пришли фразу ещё раз, попробую озвучить.",
     "words": "Слова пока не сложились в разбор. Нажми ещё раз, я попробую.",
     "assess": "Не смогла проверить запись. Скажи ещё раз, не торопись.",
+    "understand": "Тайский я услышала, но перевести не вышло. Скажи ещё раз чуть медленнее.",
     "dialogue": "Я на связи, но ответ сейчас не сложился. Попробуй сказать ещё раз.",
 }
+
+
+def mostly_thai(text: str) -> bool:
+    thai = len(re.findall(r"[ก-๛]", text))
+    return thai > 0 and thai >= len(re.findall(r"[а-яёА-ЯЁ]", text))
 
 
 def _button(text: str, action: str, *, style: str | None = None) -> InlineKeyboardButton:
@@ -535,16 +541,25 @@ class TaikaBot:
             )
             return
         politeness = self.store.politeness(user_id)
+        quota_day = None if full_access else day
         if message.voice:
             async with progress(message, LISTENING) as status:
                 voice = await self._download_voice(message)
                 if voice is None:
                     return
-                ru = await self._validate_ru(message, await self.services.transcribe(voice))
+                heard = await self.services.transcribe(voice, language=None, prompt=AUTO_ASR_PROMPT)
+                if mostly_thai(heard):
+                    async with waiting_cues(status, ("☝️ Слышу тайский. Перевожу.",), update_now=True):
+                        await self._send_heard(message, user_id, heard, quota_day)
+                    return
+                ru = await self._validate_ru(message, heard)
                 if ru is None:
                     return
                 async with waiting_cues(status, translation_cues(ru, message.message_id), update_now=True):
-                    await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+                    await self._send_phrase(message, user_id, ru, politeness, quota_day)
+        elif mostly_thai(message.text or ""):
+            async with progress(message, "☝️ Читаю тайский. Перевожу.") as _status:
+                await self._send_heard(message, user_id, message.text, quota_day)
         else:
             ru = await self._validate_ru(message, message.text)
             if ru is None:
@@ -552,7 +567,30 @@ class TaikaBot:
             cue, *followups = translation_cues(ru, message.message_id)
             async with progress(message, cue) as status:
                 async with waiting_cues(status, tuple(followups)):
-                    await self._send_phrase(message, user_id, ru, politeness, None if full_access else day)
+                    await self._send_phrase(message, user_id, ru, politeness, quota_day)
+
+    async def _send_heard(self, message: Message, user_id: int, heard: str, quota_day: str | None) -> None:
+        """The user spoke or wrote Thai: show what was understood, its Russian meaning and the reading."""
+        thai = " ".join(heard.split())
+        if len(thai) > 200:
+            await message.reply_text("Фраза длинная. Скажи покороче, одну мысль за раз.")
+            return
+        phrase = await self.services.understand(thai)
+        caption = "🎙 <i>Я услышала:</i>\n" + phrase_caption((phrase,))
+        if _caption_size(caption) > 1024:
+            caption = "🎙 <i>Я услышала:</i>\n" + phrase_caption((phrase,), pretty=False)
+        if _caption_size(caption) > 1024:
+            await message.reply_text("Перевод получился слишком длинным. Скажи покороче.")
+            return
+        audio = await self.services.speak(phrase.thai)
+        phrase_id = uuid4().hex
+        await message.reply_voice(
+            InputFile(audio, filename="taika.mp3"), caption=caption, parse_mode=ParseMode.HTML,
+            reply_markup=phrase_buttons(phrase_id, phrase, quota_day is None),
+        )
+        if self._can_reels(user_id):
+            self.store.reels_remember(user_id, phrase, "heard")
+        self.store.delivered(user_id, message.message_id, SavedPhrase(phrase_id, phrase), quota_day)
 
     @staticmethod
     async def _validate_ru(message: Message, text: str) -> str | None:
